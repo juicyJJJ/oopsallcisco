@@ -6,11 +6,16 @@
 #  HOW TO RUN
 #     sed -i 's/\r$//' cyberpatriot_ubuntu.sh   # only if copied from Windows/Google Docs
 #     sudo bash cyberpatriot_ubuntu.sh
+#     sudo bash cyberpatriot_ubuntu.sh <README-url-or-file>   # optional: point it at the README
 #
 #  BEFORE YOU RUN IT
 #   1. Answer the FORENSICS QUESTIONS first. This script removes users,
 #      software and media files those questions often ask about.
-#   2. Read the README. Have ready: authorized admins, authorized standard
+#   2. Read the README. The script also reads it itself (from the Desktop
+#      shortcut) and pre-fills the admins, standard users, groups and
+#      critical services; you confirm each one. If it gets anything wrong,
+#      answer "e" (edit) or "m" (type everything by hand) on its summary
+#      screen — so still have ready: authorized admins, authorized standard
 #      users, and every service the README calls "critical"/"required".
 #   3. Open a SECOND terminal, run `sudo -i`, and leave it open until you've
 #      confirmed you can still log in and use sudo. It's your safety net.
@@ -275,6 +280,322 @@ echo "${R}${W}STOP: answer the FORENSICS QUESTIONS before running this.${N}"
 echo "${R}This script removes users, software and media files they may ask about.${N}"
 ask_yn "Forensics questions answered (or answers saved) and README read?" || { echo "Run it again when you're ready."; exit 0; }
 
+#---------------------------- README (automatic) ------------------------------
+# Finds the README (Desktop shortcut -> URL or file), downloads it and pulls out
+# the admins, standard users, "(you)", groups and critical services. They become
+# the DEFAULT answers below (Enter accepts, typing overrides). Choose "m" on the
+# summary screen to ignore it and answer everything by hand.
+section "Reading the README"
+README_OK=false; README_CRIT_FOUND=false; README_YOU=""
+README_TXT="$LOGDIR/README.txt"
+README_ADMINS=(); README_STD=(); README_GROUPS=()
+declare -A README_SVC=()          # NEED_SSH -> critical | mentioned
+
+# Service question variable = words that mean that service
+README_SVC_RE=(
+  "NEED_SSH=ssh|(^|[^v])sftp"
+  "NEED_FTP=vsftpd|pure-?ftpd|proftpd|(^|[^s])ftp"
+  "NEED_SAMBA=samba|(^|[^a-z])smb|cifs|windows file shar"
+  "NEED_WEB=apache|httpd|nginx|lighttpd|web[ -]?(server|site|app)|wordpress|joomla|drupal|phpmyadmin"
+  "NEED_MYSQL=mysql|mariadb"
+  "NEED_PGSQL=postgres"
+  "NEED_DNS=bind9|(^|[^a-z])(bind|dns)([^a-z]|$)"
+  "NEED_MAIL=postfix|dovecot|exim|sendmail|mail[ -]?server|smtp|imap|pop3"
+  "NEED_PRINT=cups|printing|printer"
+  "NEED_NFS=(^|[^a-z])nfs"
+  "NEED_TELNET=telnet"
+  "NEED_VNC=vnc|xrdp|remote[ -]desktop|(^|[^a-z])rdp([^a-z]|$)"
+)
+README_SVC_ALL=$(IFS='|'; printf '%s' "${README_SVC_RE[*]#*=}")   # every service word, one regex
+
+# README (HTML or pasted text) -> clean plain text, one item per line.
+# perl-base is Essential on Ubuntu/Mint/Debian. -0777 reads the whole file, so tags and
+# <script> blocks that span lines (or a whole page on one line) are handled.
+readme_html2txt() {
+  perl -0777 -pe '
+    BEGIN { sub ent { my $c = shift; return chr($c) if $c < 128; return " " if $c == 160;
+                      return "\"" if $c == 8220 || $c == 8221; return "\x27" if $c == 8216 || $c == 8217;
+                      return "-" if $c == 8226 || $c == 8211 || $c == 8212; return ""; } }
+    s/\r//g;
+    s/\xef\xbb\xbf//g; s/\xe2\x80[\x8b-\x8f]//g;          # BOM, zero-width characters
+    s/\xc2\xa0/ /g;                                       # non-breaking space (Firefox copy/paste)
+    s/\xe2\x80[\x9c\x9d]/"/g; s/\xe2\x80[\x98\x99]/\x27/g; # curly quotes -> straight
+    s/\xe2\x80[\xa2\x93\x94]/-/g;                         # bullet, en/em dash
+    if (/<(html|body|head|p|pre|div|br|h[1-6]|ul|ol|li|table|b)\b[^>]*>/i) {   # only strip tags from HTML
+      s/<!--.*?-->//gs;
+      s/<(script|style|noscript|head)\b.*?<\/\1\s*>//gis;
+      s/<li\b[^>]*>/\n- /gi;  s/<\/li\s*>//gi;
+      s/<br\b[^>]*>/\n/gi;
+      s/<\/?(p|div|tr|h[1-6]|pre|ul|ol|table|section|article|header|footer|blockquote|dl|dt|dd|center)\b[^>]*>/\n/gi;
+      s/<\/t[dh]\s*>/ /gi;
+      s/<[^>]*>//gs;
+      s/&nbsp;/ /gi; s/&lt;/</gi; s/&gt;/>/gi; s/&quot;|&[lr]dquo;/"/gi; s/&apos;|&[lr]squo;/\x27/gi; s/&bull;/-/gi;
+      s/&#(\d+);/ent($1)/ge; s/&#x([0-9a-f]+);/ent(hex($1))/gie;
+      s/&amp;/&/gi;
+    }
+    s/[ \t]+$//mg; s/\n{3,}/\n\n/g;'
+}
+# One sentence per line (for groups, the to-do list, and prohibited-tool checks)
+readme_sentences() { sed -E 's/([.!?])[[:space:]]+([A-Z"(])/\1\n\2/g' "$README_TXT"; }
+
+# Where is it? A file on someone's Desktop with "readme" in the name.
+readme_find() {
+  local f
+  for f in "$DESKTOP"/* /home/*/Desktop/* /root/Desktop/*; do
+    [[ -f $f && ${f,,} == *readme* ]] && { printf '%s\n' "$f"; return 0; }
+  done
+  return 1
+}
+# A .desktop shortcut -> the URL / file it opens (only its Exec= / URL= lines); anything else -> itself
+readme_target() {
+  local f=$1 t lines
+  if [[ ${f,,} == *.desktop ]]; then
+    lines=$(grep -E '^(Exec|URL)(\[[^]]*\])?[[:space:]]*=' "$f")
+    t=$(grep -m1 -oE '(https?|file)://[^"'"'"' ]+' <<<"$lines")
+    [[ -z $t ]] && t=$(grep -oE '/[^"'"'"' ]+\.(html?|txt|md)' <<<"$lines" | head -1)
+    printf '%s' "$t"
+  else printf '%s' "$f"; fi
+}
+readme_fetch() { # URL or path -> raw README on stdout
+  local s=$1
+  case $s in
+    http://*|https://*)
+      if command -v wget >/dev/null; then wget -qO- -T 20 -t 2 -U 'Mozilla/5.0' -- "$s"
+      elif command -v curl >/dev/null; then curl -fsSL --max-time 25 -A 'Mozilla/5.0' -- "$s"
+      elif command -v python3 >/dev/null; then
+        python3 -c 'import sys,urllib.request as u; r=u.Request(sys.argv[1],headers={"User-Agent":"Mozilla/5.0"}); sys.stdout.write(u.urlopen(r,timeout=25).read().decode("utf-8","replace"))' "$s"
+      else return 1; fi ;;
+    file://*) s=${s#file://}; s=${s#localhost}; s=$(printf '%b' "${s//%/\\x}"); cat -- "$s" ;;   # %20 -> space
+    *) cat -- "$s" ;;
+  esac
+}
+readme_editor() { # FILE — nano unless $EDITOR is set; talks to the real terminal
+  local ed=${EDITOR:-}
+  [[ -z $ed ]] && { command -v nano >/dev/null && ed="nano" || ed="vi"; }
+  if [[ $TTY == /dev/tty ]]; then $ed "$1" </dev/tty >/dev/tty; else $ed "$1" <"$TTY"; fi
+}
+readme_paste() { # -> README_RAW
+  echo "   In Firefox: open the README, press Ctrl+A then Ctrl+C."
+  echo "   In the editor that opens: Ctrl+Shift+V to paste, then Ctrl+O, Enter, Ctrl+X to save and exit."
+  local pf="$LOGDIR/README-pasted.txt"; : >"$pf"
+  readme_editor "$pf"; README_RAW=$(cat "$pf")
+}
+
+# Prints "A name you" / "U name you" for every name in the two README lists.
+readme_parse_users() {
+  awk '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    function ok(n,  l) { l = tolower(n)
+      return n ~ /^[A-Za-z_][A-Za-z0-9_.-]*$/ && length(n) <= 32 && l !~ /^(none|na|password|passwords|and|or|you)$/ }
+    function emit(m, n, y) { print m, n, y; got = 1 }
+    function inline(m, s,   a, k, i, cnt, nm, yy) {        # "bob (you), amy" after the colon
+      k = split(s, a, /[ \t,;]+/); cnt = 0
+      for (i = 1; i <= k; i++) {
+        if (a[i] == "") continue
+        if (tolower(a[i]) == "(you)") { if (cnt) yy[cnt] = 1; continue }
+        if (ok(a[i])) { nm[++cnt] = a[i]; yy[cnt] = 0 }
+      }
+      for (i = 1; i <= cnt; i++) emit(m, nm[i], yy[i])
+    }
+    function header(m,   rest) {
+      mode = m; got = 0; gap = 0; pend = ""
+      rest = line; if (sub(/^[^:]*:/, "", rest) && trim(rest) != "") inline(m, trim(rest))
+    }
+    { line = trim($0); sub(/^[-*][ \t]*/, "", line); low = tolower(line) }
+    # A header is the whole line ("Authorized Users:" / "Authorized Users: a, b"), never a sentence.
+    low ~ /^authori[sz]ed[ \t]+administrators?([ \t]+and[ \t]+(standard[ \t]+)?users)?[ \t]*(\([^)]*\))?[ \t]*(:.*)?$/ { header("A"); next }
+    low ~ /^authori[sz]ed[ \t]+(standard[ \t]+)?users?[ \t]*(\([^)]*\))?[ \t]*(:.*)?$/ { header("U"); next }
+    mode == "" { next }
+    line == "" { if (got) gap = 1; next }
+    low ~ /^password[ \t]*:/ { if (pend != "") { emit(mode, pend, pendyou); pend = ""; gap = 0 }; next }
+    {
+      you  = (low ~ /\(you\)/) ? 1 : 0
+      name = line; sub(/[ \t]*\(.*$/, "", name); name = trim(name)
+      if (!ok(name)) { mode = ""; next }                  # a sentence = the list is over
+      if (gap) {
+        # After a blank line an admin only counts if a "password:" line follows it;
+        # a standard-user list is over.
+        if (mode == "A" && pend == "") { pend = name; pendyou = you; next }
+        mode = ""; next
+      }
+      emit(mode, name, you)
+    }'
+}
+
+# The critical-services list: a "Critical services:" heading and the items after it,
+# or a sentence like "Apache2 is a critical service". Scoring rules ("points are
+# deducted if critical services are stopped") are skipped.
+readme_crit_region() {
+  awk -v svc="$README_SVC_ALL" '
+    { low = tolower($0) }
+    low ~ /critical/ && low ~ /service/ && low !~ /(point|deduct|penal|scor)/ {
+      print; n = 0; gap = 0
+      on = (low ~ /:[ \t]*$/) || (length(low) < 40 && low !~ svc)   # a heading: the list follows
+      next }
+    on {
+      if ($0 ~ /^[ \t]*$/) { gap = 1; next }
+      item = ($0 ~ /^[ \t]*[-*]/) || (low ~ svc && length(low) < 50 && low !~ /\.[ \t]*$/)   # bullet, or a short non-sentence naming a service
+      if (gap && !item) { on = 0; next }                 # blank line, then not a list item = done
+      if (++n > 15) { on = 0; next }
+      gap = 0; print }'
+}
+
+readme_extract() {
+  local kind name you l g m members crit kv var re
+  local -a seen=()
+  README_ADMINS=(); README_STD=(); README_GROUPS=(); README_YOU=""; README_SVC=(); README_CRIT_FOUND=false
+
+  while read -r kind name you; do
+    # Linux usernames are lowercase; "Bob" in the README means the account "bob"
+    [[ $name =~ [A-Z] ]] && ! id "$name" &>/dev/null && name=${name,,}
+    case $kind in
+      A) in_list "$name" "${README_ADMINS[@]}" || README_ADMINS+=("$name") ;;
+      U) in_list "$name" "${README_ADMINS[@]}" "${README_STD[@]}" || README_STD+=("$name") ;;
+    esac
+    [[ $you == 1 ]] && README_YOU=$name
+  done < <(readme_parse_users <"$README_TXT")
+
+  # Groups, one sentence at a time:  'group named X'  'the group "X"'  'the "X" group'
+  while IFS= read -r l; do
+    l=${l//\'/\"}
+    g=$(sed -nE 's/.*group[[:space:]]+(named|called)[[:space:]]+"?([A-Za-z_][A-Za-z0-9_-]*)"?.*/\2/Ip' <<<"$l" | head -1)
+    [[ -z $g ]] && g=$(sed -nE 's/.*group[[:space:]]+"([A-Za-z_][A-Za-z0-9_-]*)".*/\1/Ip' <<<"$l" | head -1)
+    [[ -z $g ]] && g=$(sed -nE 's/.*(^|[[:space:]])"?([A-Za-z_][A-Za-z0-9_-]*)"?[[:space:]]+group([^a-z]|$).*/\2/Ip' <<<"$l" | head -1)
+    g=${g,,}
+    [[ -z $g || $g =~ ^(a|an|the|new|this|that|same|each|any|user|users|their|his|her|its|primary|following|existing|correct|proper|sudo|admin|adm|wheel|root|administrators?)$ ]] && continue
+    in_list "$g" "${seen[@]}" && continue; seen+=("$g")
+    members=""
+    for m in "${README_ADMINS[@]}" "${README_STD[@]}"; do
+      grep -qiwF -- "$m" <<<"$l" && members+="${members:+,}$m"
+    done
+    README_GROUPS+=("$g${members:+:$members}")
+  done < <(readme_sentences | grep -iE 'group' | grep -iE '(^|[^a-z])(create|add|new|make|member)')
+
+  # Services: "critical" if in the critical-services list, else "mentioned" if named anywhere
+  crit=$(readme_crit_region <"$README_TXT")
+  for kv in "${README_SVC_RE[@]}"; do
+    var=${kv%%=*}; re=${kv#*=}
+    if grep -qiE -- "$re" <<<"$crit"; then README_SVC[$var]=critical; README_CRIT_FOUND=true
+    elif grep -qiE -- "$re" "$README_TXT"; then README_SVC[$var]=mentioned; fi
+  done
+  # "Critical services: none"
+  grep -qiE 'critical[^:]*:[[:space:]]*none|^[[:space:]]*-?[[:space:]]*none[.]?[[:space:]]*$' <<<"$crit" && README_CRIT_FOUND=true
+}
+
+readme_show() {
+  local k kv crit=() ment=()
+  for kv in "${README_SVC_RE[@]}"; do k=${kv%%=*}
+    case ${README_SVC[$k]:-} in critical) crit+=("${k#NEED_}") ;; mentioned) ment+=("${k#NEED_}") ;; esac
+  done
+  $README_CRIT_FOUND && ((${#crit[@]} == 0)) && crit=("NONE")
+  echo "${W}----------------------- WHAT THE README SAYS -----------------------${N}"
+  echo " You                 : ${README_YOU:-(not marked)}"
+  echo " Administrators      : ${README_ADMINS[*]:-(none found)}"
+  echo " Standard users      : ${README_STD[*]:-(none found)}"
+  echo " Groups to create    : ${README_GROUPS[*]:-(none found)}"
+  echo " Critical services   : ${crit[*]:-(no list found — you will answer each one)}"
+  echo " Also mentioned      : ${ment[*]:-(nothing)}   <- not listed as critical; check these yourself"
+  echo "${W}---------------------------------------------------------------------${N}"
+}
+
+# Editable version of the results (if the parser got something wrong)
+readme_edit() {
+  local f="$LOGDIR/README-parsed.txt" kind val kv k
+  { echo "# Fix anything that's wrong, then save and exit (nano: Ctrl+O, Enter, Ctrl+X)."
+    echo "# One per line:   admin NAME   |   user NAME   |   group NAME:user1,user2   |   service NAME"
+    echo "# Service names:  SSH FTP SAMBA WEB MYSQL PGSQL DNS MAIL PRINT NFS TELNET VNC"
+    echo "#                 (apache, mariadb, vsftpd... work too).  No critical services:  service NONE"
+    for k in "${README_ADMINS[@]}"; do echo "admin $k"; done
+    for k in "${README_STD[@]}"; do echo "user $k"; done
+    for k in "${README_GROUPS[@]}"; do echo "group $k"; done
+    for kv in "${README_SVC_RE[@]}"; do k=${kv%%=*}; [[ ${README_SVC[$k]:-} == critical ]] && echo "service ${k#NEED_}"; done
+    $README_CRIT_FOUND && ! grep -q critical <<<"${README_SVC[*]}" && echo "service NONE"
+  } >"$f"
+  readme_editor "$f"
+  README_ADMINS=(); README_STD=(); README_GROUPS=(); README_CRIT_FOUND=false
+  for k in "${!README_SVC[@]}"; do [[ ${README_SVC[$k]} == critical ]] && README_SVC[$k]=mentioned; done
+  while read -r kind val _; do
+    [[ -z $val ]] && continue
+    case ${kind,,} in
+      admin)   in_list "$val" "${README_ADMINS[@]}" || README_ADMINS+=("$val") ;;
+      user)    in_list "$val" "${README_ADMINS[@]}" "${README_STD[@]}" || README_STD+=("$val") ;;
+      group)   README_GROUPS+=("$val") ;;
+      service) README_CRIT_FOUND=true
+               for kv in "${README_SVC_RE[@]}"; do k=${kv%%=*}
+                 if [[ ${val^^} == "${k#NEED_}" ]] || grep -qiE -- "${kv#*=}" <<<"$val"; then README_SVC[$k]=critical; fi
+               done ;;
+    esac
+  done < <(grep -vE '^[[:space:]]*(#|$)' "$f")
+}
+
+# ---- 1) get the README text ----
+README_RAW=""; README_FETCHED=false
+if [[ -s $README_TXT ]] && ask_yn "Use the README saved by an earlier run ($README_TXT)?"; then
+  README_OK=true
+else
+  src=""
+  [[ ${1:-} == http*://* || -f ${1:-} ]] && src=$1          # README given as the script's argument
+  if [[ -z $src ]] && rf=$(readme_find); then
+    src=$(readme_target "$rf"); info "Found README shortcut: $rf"
+  fi
+  if [[ -n $src ]]; then
+    info "Reading README from: $src"
+    README_RAW=$(readme_fetch "$src" 2>>"${LOG:-/dev/null}"); README_FETCHED=true
+  fi
+  while [[ -z $README_RAW ]]; do
+    echo "${Y}Couldn't get the README automatically${src:+ from $src}.${N}"
+    echo "   1 = type its URL or file path     2 = paste its text     3 = skip (type everything by hand)"
+    c=$(ask "Choice [1/2/3]:")
+    case $c in
+      1) src=$(ask "README URL or path:"); README_RAW=$(readme_fetch "$src" 2>>"${LOG:-/dev/null}"); README_FETCHED=true ;;
+      2) readme_paste; README_FETCHED=false ;;
+      3) break ;;
+    esac
+  done
+  if [[ -n $README_RAW ]]; then
+    printf '%s\n' "$README_RAW" >"$LOGDIR/README.raw"
+    readme_html2txt <<<"$README_RAW" >"$README_TXT"
+    README_OK=true
+  fi
+fi
+
+# ---- 2) pull the answers out and confirm them ----
+if $README_OK; then
+  readme_extract
+  # Downloaded but no user list (an error page, or the page builds itself with JavaScript)?
+  if ((${#README_ADMINS[@]} == 0)) && $README_FETCHED \
+     && ask_yn "No 'Authorized Administrators' list in what was downloaded. Paste the README text from Firefox instead?"; then
+    readme_paste
+    if [[ -n $README_RAW ]]; then
+      printf '%s\n' "$README_RAW" >"$LOGDIR/README.raw"; readme_html2txt <<<"$README_RAW" >"$README_TXT"; readme_extract
+    fi
+  fi
+  log "README read (plain-text copy: $README_TXT)"
+  ((${#README_ADMINS[@]})) || warn "No 'Authorized Administrators' list found in the README — you'll type the users in."
+  while true; do
+    readme_show
+    echo "   y = yes, use it     e = fix it in an editor     m = ignore it, I'll type everything by hand"
+    c=$(ask "Does this match the README? [y/e/m]:")
+    case ${c,,} in
+      y|yes) break ;;
+      e|n|no) readme_edit ;;
+      m) README_OK=false; info "README ignored — answer every question by hand, like before."; break ;;
+      *) echo "    Please type y, e or m." ;;
+    esac
+  done
+  $README_OK && [[ -n $README_YOU && $README_YOU != "$MAIN_USER" ]] && \
+    warn "The README marks '$README_YOU' as you, but you're logged in as '$MAIN_USER'. Check you're on the right account!"
+  $README_OK && { echo "--- README parse (confirmed by you) ---"
+    echo "   admins: ${README_ADMINS[*]}   users: ${README_STD[*]}   groups: ${README_GROUPS[*]}"
+    echo "--- README to-do lines (things it asks you to do or not do) — tick each one off ---"
+    readme_sentences \
+      | grep -iE '(^|[^a-z])(must|should|required?|requires|needs?|do not|don.t|not (be )?(allowed|permitted|authori[sz]ed)|prohibited|unauthori[sz]ed|install(ed)?|remove|create|disable|enable|change|update|only)([^a-z]|$)' \
+      | grep -viE '^[[:space:]]*password[[:space:]]*:' | awk 'length > 15' | sed -E 's/^[[:space:]-]*/   [ ] /' | head -60
+    echo; } >>"$REPORT"
+else
+  info "No README — answer the questions by hand as usual."
+fi
+
 #--------------------------------- users --------------------------------------
 section "Authorized users (copy them from the README)"
 mapfile -t HUMAN_USERS < <(human_users)
@@ -283,10 +604,22 @@ printf '   %s\n' "${HUMAN_USERS[@]}"
 mapfile -t UID0_USERS < <(awk -F: '$3==0 && $1!="root"{print $1}' /etc/passwd)
 
 while true; do
-  line=$(ask "AUTHORIZED ADMINISTRATORS (space/comma separated, include yourself):")
-  read -ra AUTH_ADMINS <<<"${line//,/ }"
-  line=$(ask "AUTHORIZED STANDARD USERS (space/comma separated, Enter if none):")
-  read -ra TMP_STD <<<"${line//,/ }"
+  # README lists on the first pass; typed lists (README = Enter default) after a "no"
+  if ${README_OK:-false} && ((${#README_ADMINS[@]})) && [[ ${README_USED:-false} == false ]]; then
+    README_USED=true
+    AUTH_ADMINS=("${README_ADMINS[@]}"); TMP_STD=("${README_STD[@]}")
+    info "Using the user lists from the README (answer 'n' at the plan to type them yourself)"
+  else
+    def_a=""; def_s=""
+    ${README_OK:-false} && { def_a="${README_ADMINS[*]}"; def_s="${README_STD[*]}"; }
+    line=$(ask "AUTHORIZED ADMINISTRATORS (space/comma separated, include yourself)${def_a:+ [Enter = $def_a]}:")
+    [[ -z $line ]] && line=$def_a
+    read -ra AUTH_ADMINS <<<"${line//,/ }"
+    line=$(ask "AUTHORIZED STANDARD USERS (space/comma separated, ${def_s:+[Enter = $def_s, - = none]}${def_s:-Enter if none}):")
+    [[ -z $line ]] && line=$def_s
+    [[ $line == - ]] && line=""
+    read -ra TMP_STD <<<"${line//,/ }"
+  fi
   in_list "$MAIN_USER" "${AUTH_ADMINS[@]}" || AUTH_ADMINS+=("$MAIN_USER")
 
   # drop system accounts typed by mistake; anyone listed as admin is an admin
@@ -344,7 +677,14 @@ for u in "${HIDDEN_USERS[@]}"; do
   ask_yn "System account '$u' (UID $(uid_of "$u")) has a login shell AND a password — likely a hidden user. Delete it?" && HIDDEN_DELETE+=("$u")
 done
 
-line=$(ask "Groups the README wants created? Format group:user1,user2 (space between groups), Enter for none:")
+if ${README_OK:-false} && ((${#README_GROUPS[@]})); then
+  echo "   README asks for: ${README_GROUPS[*]}"
+  line=$(ask "Groups to create, format group:user1,user2 [Enter = README list above, - = none]:")
+  [[ -z $line ]] && line="${README_GROUPS[*]}"
+  [[ $line == - ]] && line=""
+else
+  line=$(ask "Groups the README wants created? Format group:user1,user2 (space between groups), Enter for none:")
+fi
 read -ra GROUP_SPECS <<<"$line"
 
 #-------------------------------- password ------------------------------------
@@ -363,10 +703,29 @@ ask_yn "Also change YOUR password ($MAIN_USER)? Only if the README calls it weak
 
 #-------------------------------- services ------------------------------------
 section "Critical services (answer from the README)"
+# README answer = Enter default ([Y/n] critical, [y/N] not listed, no default if only mentioned)
+ask_yn_def() { # "question" [y|n]  — Enter picks the default; no default = plain ask_yn
+  local ans d=${2:-}
+  [[ -z $d ]] && { ask_yn "$1"; return; }
+  while true; do
+    if [[ $d == y ]]; then read -rp "${Y}[?]${N} $1 [Y/n]: " ans <"$TTY"
+    else read -rp "${Y}[?]${N} $1 [y/N]: " ans <"$TTY"; fi
+    case "${ans:-$d}" in [Yy]|[Yy][Ee][Ss]) return 0 ;; [Nn]|[Nn][Oo]) return 1 ;; esac
+    echo "    Please type y or n."
+  done
+}
 svc_q() { # VAR "question" pkg...
-  local var=$1 q=$2 tag="(not installed)" p; shift 2
+  local var=$1 q=$2 tag="" p hint="" def=""; shift 2
+  (($#)) && tag="(not installed)"     # follow-up questions name no package, so show no tag
   for p in "$@"; do is_installed "$p" && { tag="${G}(installed)${N}"; break; }; done
-  if ask_yn "$q $tag"; then printf -v "$var" true; else printf -v "$var" false; fi
+  if ${README_OK:-false} && (($#)); then   # follow-up questions get no README default
+    case ${README_SVC[$var]:-} in
+      critical)  hint="${G}README: CRITICAL${N}"; def=y ;;
+      mentioned) hint="${Y}README mentions it, not as critical — check${N}" ;;
+      *)         $README_CRIT_FOUND && { hint="README: not listed"; def=n; } ;;
+    esac
+  fi
+  if ask_yn_def "$q $tag${hint:+ <$hint>}" "$def"; then printf -v "$var" true; else printf -v "$var" false; fi
 }
 SAMBA_GUEST=false; DB_REMOTE=false
 svc_q NEED_SSH    "SSH server (OpenSSH) required?" openssh-server
@@ -384,7 +743,13 @@ svc_q NEED_NFS    "NFS file sharing required?" nfs-kernel-server
 svc_q NEED_TELNET "Telnet server required? (almost never)" telnetd inetutils-telnetd
 svc_q NEED_VNC    "Remote desktop (VNC / xrdp) required?" x11vnc xrdp tigervnc-standalone-server tightvncserver
 DISABLE_IPV6=false
-ask_yn "Does the README say to DISABLE IPv6? (normally NO)" && DISABLE_IPV6=true
+ipv6def=""
+if ${README_OK:-false}; then
+  ipv6hit=$(readme_sentences | grep -m1 -iE 'ipv6')
+  if [[ -n $ipv6hit ]]; then echo "   README: ${ipv6hit:0:160}"     # mentioned: you decide (no default)
+  else ipv6def=n; fi                                                 # not mentioned: leave IPv6 on
+fi
+ask_yn_def "Does the README say to DISABLE IPv6? (normally NO)" "$ipv6def" && DISABLE_IPV6=true
 
 echo
 echo "Install updates at the END of the script?"
@@ -1372,9 +1737,33 @@ PROHIBITED=(
   frostwire vuze
 )
 PROHIBITED+=(logkeys xspy lkl uberkey THC-Keylogger)
+# Ask before removing a 'prohibited' tool the README says is needed (e.g. Wireshark)
+if ${README_OK:-false}; then
+  tail_re=')$'
+  README_SENT=$(readme_sentences)
+  for p in "${PROHIBITED[@]}"; do
+    is_installed "$p" || continue
+    in_list "$p" "${AUTH_ALL[@]}" && continue          # a username, not a program
+    hit=""
+    for w in "$p" "$(sed -E 's/-(qt|gtk|common|cli|client|daemon|core|data|graphical|text-only|framework|traditional|openbsd)$//' <<<"$p")"; do
+      [[ ${#w} -lt 4 || " set sock socket talk hunt finger john nis " == *" $w "* ]] && continue   # too generic to search for
+      hit=$(grep -m1 -iwF -- "$w" <<<"$README_SENT") && break
+    done
+    [[ -z $hit ]] && continue
+    if grep -qiE 'prohibit|not (be )?(allowed|permitted|authori[sz]ed)|unauthori[sz]ed|uninstall|remove|must not|should not|do not|don.t|banned|hacking tool' <<<"$hit" \
+       && ! grep -qiE 'except|other than|aside from|besides|but not' <<<"$hit"; then
+      info "README says '$p' isn't allowed — removing it as usual"; continue
+    fi
+    echo "${Y}   README mentions '$p':${N} ${hit:0:160}"
+    if ask_yn "   Keep '$p'? (y = the README needs it, n = remove it)"; then
+      PROTECT_PKG_RE="${PROTECT_PKG_RE%"$tail_re"}|${p//./\\.}$tail_re"
+      log "Keeping $p — the README mentions it"; review "Kept $p because the README says: ${hit:0:160}"
+    fi
+  done
+fi
 for p in "${PROHIBITED[@]}"; do safe_purge "$p"; done
 # wireshark/tcpdump: if the README names them as allowed, say so manually
-review "[!] If README lists a network tool (nmap/wireshark/tcpdump) as REQUIRED, reinstall it; this script removed all of them."
+review "[!] If README lists a network tool (nmap/wireshark/tcpdump) as REQUIRED and you did not keep it above, reinstall it."
 
 # Netcat traditional symlink
 [[ -L /usr/bin/nc || -e /usr/bin/nc ]] && ! is_installed netcat-openbsd && ! is_installed netcat-traditional && rm -f /usr/bin/nc 2>/dev/null
