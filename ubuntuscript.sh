@@ -19,6 +19,7 @@
 #      users, and every service the README calls "critical"/"required".
 #   3. Open a SECOND terminal, run `sudo -i`, and leave it open until you've
 #      confirmed you can still log in and use sudo. It's your safety net.
+#   (No working sudo? Use a LOGIN root shell:  su -   — plain `su` leaves /usr/sbin out of PATH.)
 #
 #  SAFETY DESIGN
 #   * Nothing destructive happens without showing you what and asking first.
@@ -27,35 +28,48 @@
 #     PAM module check, service restart check). Failed validation = rollback.
 #   * Services the README needs are hardened, never removed.
 #   * Packages are only purged if apt confirms it won't also remove the
-#     desktop or a critical package. No `apt autoremove` (it can delete the
-#     whole desktop after a purge).
+#     desktop or a critical package. No `apt autoremove`; anything a purge
+#     orphans is marked "manual" so a later autoremove can't strip the desktop.
 #   * Your own account is never deleted, demoted or locked.
 #   * Anything that looks like the CyberPatriot scoring engine is skipped.
 #==============================================================================
 
 if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi
-if [[ $EUID -ne 0 ]]; then echo "This script must be run as root:  sudo bash $0"; exit 1; fi
+if [[ $EUID -ne 0 ]]; then echo "This script must be run as root:  sudo bash $0   (or from a 'su -' shell)"; exit 1; fi
 
+# Plain `su` (without the dash) keeps the calling user's PATH (no /usr/sbin), which breaks
+# useradd, visudo, sysctl, ufw, ... so always use a full root PATH.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export DEBIAN_FRONTEND=noninteractive
 export UCF_FORCE_CONFFOLD=1
 export NEEDRESTART_SUSPEND=1
-APT_OPTS=(-y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+export APT_LISTCHANGES_FRONTEND=none
+export APT_LISTBUGS_FRONTEND=none
+# Lock::Timeout: wait (up to 10 min) instead of failing when automatic updates hold the apt lock
+APT_OPTS=(-y -q -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
 umask 022
+SELF=$(readlink -f "$0" 2>/dev/null)
+declare -A SAFE_PID=()
+_p=$$; while [[ $_p =~ ^[0-9]+$ ]] && ((_p > 1)); do SAFE_PID[$_p]=1; _p=$(awk '/^PPid:/{print $2}' "/proc/$_p/status" 2>/dev/null); done
 
 if [[ -t 1 ]]; then R=$'\e[1;31m'; G=$'\e[1;32m'; Y=$'\e[1;33m'; C=$'\e[1;36m'; W=$'\e[1m'; N=$'\e[0m'
 else R=; G=; Y=; C=; W=; N=; fi
 TTY=/dev/tty
-{ : <"$TTY"; } 2>/dev/null || TTY=/dev/stdin
+if ! { : <"$TTY"; } 2>/dev/null; then echo "Run this script from a terminal window — it needs to ask you questions."; exit 1; fi
 
 #----------------------------- main user / paths ------------------------------
 MAIN_USER=${SUDO_USER:-}
 if [[ -z $MAIN_USER || $MAIN_USER == root ]]; then
-  read -rp "Enter YOUR username (the account you log in with): " MAIN_USER <"$TTY"
+  guess=$(logname 2>/dev/null); [[ $guess == root ]] && guess=
+  read -rp "Enter YOUR username (the account you log in with)${guess:+ [$guess]}: " MAIN_USER <"$TTY"
+  MAIN_USER=${MAIN_USER:-$guess}
 fi
-if ! id "$MAIN_USER" &>/dev/null; then echo "User '$MAIN_USER' does not exist."; exit 1; fi
+if [[ -z $MAIN_USER ]] || ! id "$MAIN_USER" &>/dev/null; then echo "User '$MAIN_USER' does not exist."; exit 1; fi
+if [[ $MAIN_USER == root ]]; then echo "Enter your normal (non-root) login account, not root."; exit 1; fi
 MAIN_HOME=$(getent passwd "$MAIN_USER" | cut -d: -f6)
-DESKTOP=$(sudo -u "$MAIN_USER" xdg-user-dir DESKTOP 2>/dev/null)
+DESKTOP=$(runuser -u "$MAIN_USER" -- xdg-user-dir DESKTOP 2>/dev/null)
 [[ -n $DESKTOP && $DESKTOP != "$MAIN_HOME" && -d $DESKTOP ]] || DESKTOP="$MAIN_HOME/Desktop"
+[[ -d $DESKTOP ]] || { mkdir -p "$DESKTOP"; chown "$MAIN_USER": "$DESKTOP"; }   # don't leave a root-owned Desktop
 
 STAMP=$(date +%Y%m%d-%H%M%S)
 OUT="$DESKTOP/CP-Script"
@@ -69,7 +83,7 @@ chmod 700 /root/cp-backups "$BACKUP" "$QUAR"
 START=$(date +%s)
 touch "$BACKUP/.start-marker"
 {
-  echo "CyberPatriot script review list — $(date)"
+  echo "CyberPatriot script review list (Ubuntu/Mint) — $(date)"
   echo "Items marked [!] need YOUR attention. Everything else is info for forensics/manual checks."
   echo "Backups: $BACKUP     Quarantined files: $QUAR"
   echo
@@ -89,28 +103,114 @@ run()     { "$@" >>"$LOG" 2>&1; }
 ask_yn() {
   local ans
   while true; do
-    read -rp "${Y}[?]${N} $1 [y/n]: " ans <"$TTY"
+    read -rp "${Y}[?]${N} $1 [y/n]: " ans <"$TTY" || { echo; return 1; }   # terminal gone = "no"
     case "${ans,,}" in y|yes) return 0 ;; n|no) return 1 ;; esac
     echo "    Please type y or n."
   done
 }
-ask() { local __v; read -rp "${Y}[?]${N} $1 " __v <"$TTY"; printf '%s' "$__v"; }
+ask() { local __v; read -rp "${Y}[?]${N} $1 " __v <"$TTY" || true; printf '%s' "$__v"; }
 
 #-------------------------------- utilities -----------------------------------
 in_list()        { local x=$1 e; shift; for e in "$@"; do [[ $e == "$x" ]] && return 0; done; return 1; }
 group_members()  { getent group "$1" | cut -d: -f4 | tr ',' ' '; }
 user_in_group()  { group_members "$2" | tr ' ' '\n' | grep -qxF -- "$1"; }
-backup_file()    { local f; for f in "$@"; do [[ -e $f ]] && cp -a --parents "$f" "$BACKUP/files/" 2>/dev/null; done; }
+# First call wins, so $BACKUP/files always holds the PRE-script original of each file.
+backup_file()    { local f; for f in "$@"; do [[ -e $f && ! -e $BACKUP/files$f ]] && cp -a --parents "$f" "$BACKUP/files/" 2>/dev/null; done; return 0; }
 uid_of()         { id -u "$1" 2>/dev/null; }
 
-UID_MIN=$(awk '/^[[:space:]]*UID_MIN/{print $2}' /etc/login.defs); UID_MIN=${UID_MIN:-1000}
-UID_MAX=$(awk '/^[[:space:]]*UID_MAX/{print $2}' /etc/login.defs); UID_MAX=${UID_MAX:-60000}
-human_users()    { awk -F: -v min="$UID_MIN" -v max="$UID_MAX" '$3>=min && $3<=max {print $1}' /etc/passwd; }
-is_human()       { local u; u=$(uid_of "$1") || return 1; (( u >= UID_MIN && u <= UID_MAX )); }
+# The human UID range is FIXED at 1000-60000 (the Ubuntu/Debian/Mint default). Reading it from
+# login.defs would let an image raise UID_MIN to 1500 and pass a UID-1200 user off as a system account.
+LD_UID_MIN=$(awk '/^[[:space:]]*UID_MIN[[:space:]]/{print $2; exit}' /etc/login.defs 2>/dev/null)
+LD_UID_MAX=$(awk '/^[[:space:]]*UID_MAX[[:space:]]/{print $2; exit}' /etc/login.defs 2>/dev/null)
+UID_MIN=1000; UID_MAX=60000
+# human_users also lists HIGH_USERS: accounts above UID_MAX that can log in (filled in later)
+human_users()    { { awk -F: -v min="$UID_MIN" -v max="$UID_MAX" '!/^[+-]/ && $3>=min && $3<=max {print $1}' /etc/passwd
+                     local h; for h in "${HIGH_USERS[@]}"; do id "$h" &>/dev/null && printf '%s\n' "$h"; done; } | awk 'NF && !s[$0]++'; }
+is_human()       { local u; u=$(uid_of "$1") || return 1; (( u >= UID_MIN && u <= UID_MAX )) || in_list "$1" "${HIGH_USERS[@]}"; }
 
 # Anything that looks like the CyberPatriot scoring engine / VM tools / README is never touched.
-CP_PROTECT_RE='cyberpatriot|ccs|css|scor(e|ing)|aeacus|forensic|readme|vbox|virtualbox|vmware|vmtools|open-vm'
+CP_PROTECT_RE='cyberpatriot|ccs|css|scor(e|ing)|aeacus|phocus|forensic|readme|vbox|virtualbox|vmware|vmtools|open-vm|spice-vdagent|qemu-ga'
 is_protected()   { grep -qEi -- "$CP_PROTECT_RE" <<<"$1"; }
+
+# Reverse-shell / downloader patterns (cron, systemd, autostart, shell rc files, processes)
+SUSP='/dev/tcp/|/dev/udp/|bash -i|sh -i|nc [^|]*-e|ncat [^|]*-e|mkfifo|base64[[:space:]]+-d|python[0-9.]*[[:space:]]+-c|perl[[:space:]]+-e|socat|/tmp/|/dev/shm/|curl[^|]*\||wget[^|]*\|'
+# Stricter subset for files a PACKAGE installed (those may legitimately mention /tmp etc.)
+REVSH='/dev/tcp/|/dev/udp/|bash -i|nc [^|]*-e|ncat [^|]*-e|mkfifo|base64[[:space:]]+-d[[:space:]]*\||curl[^|]*\|[[:space:]]*(ba)?sh|wget[^|]*\|[[:space:]]*(ba)?sh'
+# What `sudo -l -U USER` prints when USER has full admin rights
+SUDO_ALL_RE='\(ALL([[:space:]]*:[[:space:]]*ALL)?\)[[:space:]]+(NOPASSWD:[[:space:]]*)?ALL[[:space:]]*$'
+
+#----------------------- package-ownership helpers ----------------------------
+# In system folders, anything no package installed is suspect (planted tools, backdoor
+# scripts, cron jobs). With merged /usr, /bin/x and /usr/bin/x are one file (both forms listed).
+PKGFILES="$BACKUP/pkg-owned-files.txt"
+build_pkgfiles() {
+  cat /var/lib/dpkg/info/*.list 2>/dev/null | awk '{ print }
+    /^\/(bin|sbin|lib|lib32|lib64|libx32)\//     { print "/usr" $0 }
+    /^\/usr\/(bin|sbin|lib|lib32|lib64|libx32)\// { print substr($0, 5) }' | sort -u >"$PKGFILES"
+}
+pkg_owned()     { [[ -s $PKGFILES ]] || build_pkgfiles; grep -qxF -- "$1" "$PKGFILES"; }
+not_pkg_owned() { [[ -s $PKGFILES ]] || build_pkgfiles; grep -vxFf "$PKGFILES"; }
+
+#------------------------------ quarantine helpers ----------------------------
+# "Quarantine" = move (not delete) into /root/cp-quarantine/files/<original path>.
+# The file is gone from where the scoring engine looks, but you can still restore it.
+quarantine() {
+  local f=$1 dest="$QUAR/files$1"
+  [[ -e $f || -L $f ]] || return 1
+  if is_protected "$f"; then info "Not touching $f (looks like the scoring engine / VM tools)"; return 1; fi
+  [[ $(readlink -f -- "$f") == "$SELF" ]] && return 1
+  mkdir -p "$(dirname "$dest")" && mv -f -- "$f" "$dest" 2>/dev/null
+}
+peek() { # show what's inside an archive / what a file is, to help you decide
+  case "${1,,}" in
+    *.zip|*.jar|*.whl) command -v unzip >/dev/null && unzip -l "$1" 2>/dev/null | sed -n '4,8p' ;;
+    *.tar|*.tar.*|*.tgz|*.tbz|*.tbz2|*.txz) tar -tf "$1" 2>/dev/null | head -5 ;;
+    *.deb) dpkg-deb -f "$1" Package Description 2>/dev/null | head -3 ;;
+    *) command -v file >/dev/null && file -b "$1" 2>/dev/null | cut -c1-100 ;;
+  esac | sed 's/^/        /'
+}
+# Kill processes whose PROGRAM or an ARGUMENT is exactly this file (a precise
+# 'pkill -f FILE' that can't hit an unrelated process that merely mentions the name).
+kill_running() {
+  local target=$1 d pid a exe argv n=0
+  for d in /proc/[0-9]*; do
+    pid=${d#/proc/}; [[ $pid == "$$" || -n ${SAFE_PID[$pid]:-} ]] && continue
+    exe=$(readlink "$d/exe" 2>/dev/null) || continue
+    if [[ ${exe% (deleted)} == "$target" ]]; then kill -9 "$pid" 2>/dev/null && ((n++)); continue; fi
+    argv=(); mapfile -d '' -t argv 2>/dev/null <"$d/cmdline" || continue
+    for a in "${argv[@]:1}"; do
+      [[ ${a##*/} == "${target##*/}" ]] || continue
+      [[ $a == /* ]] || a=$(readlink -f -- "$d/cwd/$a" 2>/dev/null)
+      [[ $a == "$target" ]] && { kill -9 "$pid" 2>/dev/null && ((n++)); break; }
+    done
+  done
+  ((n)) && info "Stopped $n running process(es) using $target"
+  return 0
+}
+# quarantine_files "description" FILE... — lists them, then asks: all / each / none
+quarantine_files() {
+  local desc=$1 ans f n=0 keep=(); shift
+  for f in "$@"; do is_protected "$f" || keep+=("$f"); done   # never offer the scoring engine's files
+  set -- "${keep[@]}"
+  if (($# == 0)); then info "No $desc found."; return 0; fi
+  echo "${W}Found $# $desc:${N}"
+  printf '   %s\n' "${@:1:40}"; (($# > 40)) && echo "   ... and $(($# - 40)) more (full list in REVIEW-ME.txt)"
+  review "--- $desc ---"; printf '   %s\n' "$@" >>"$REPORT"; review ""
+  while true; do
+    read -rp "${Y}[?]${N} Quarantine them? [a]ll / [e]ach (ask per file) / [n]one: " ans <"$TTY" || { ans=n; break; }
+    ans=${ans,,}; [[ $ans == a || $ans == e || $ans == n ]] && break
+  done
+  if [[ $ans == n ]]; then info "Left in place — listed in REVIEW-ME.txt"; return 0; fi
+  for f in "$@"; do
+    [[ -e $f ]] || continue
+    if [[ $ans == e ]]; then
+      echo "   $f  ($(du -h -- "$f" 2>/dev/null | cut -f1))"; peek "$f"
+      ask_yn "   Quarantine it?" || continue
+    fi
+    quarantine "$f" && ((n++))
+  done
+  log "Quarantined $n $desc (originals kept under $QUAR/files)"
+}
 
 # Levenshtein distance (for typo warnings on usernames)
 lev() {
@@ -121,20 +221,288 @@ lev() {
     print d[la,lb]}'
 }
 
+#------------------- hidden-account / privilege-trick helpers ------------------
+# The account files are variables so every check can be tested against copies.
+PW_F=/etc/passwd; SH_F=/etc/shadow; GR_F=/etc/group; GS_F=/etc/gshadow; NSS_F=/etc/nsswitch.conf
+EXTRAUSERS_D=/var/lib/extrausers
+# The ONLY shells that mean "can't log in". Matched as exact paths, so a planted
+# /tmp/nologin (or a bash copy named nologin somewhere else) doesn't count.
+NOLOGIN_SHELLS=" /usr/sbin/nologin /sbin/nologin /bin/false /usr/bin/false /bin/true /usr/bin/true /bin/sync /usr/bin/sync /sbin/shutdown /usr/sbin/shutdown /sbin/halt /usr/sbin/halt "
+# Groups that give admin/root-equivalent power if you're in them (or have their GID)
+PRIV_GROUP_NAMES=(root sudo admin wheel adm shadow disk kmem lxd docker)
+HIGH_USERS=()          # filled in by the users section (UID > UID_MAX that can log in)
+AKF_PATTERNS=()        # sshd AuthorizedKeysFile patterns (filled by load_akf_patterns)
+
+has_shell()  { [[ -z $1 ]] && return 0; [[ $NOLOGIN_SHELLS != *" $1 "* ]]; }   # empty shell field = /bin/sh
+pw_usable()  { # HASH -> 0 if it lets someone log in with a password (or with NO password)
+  local h=$1
+  [[ -z $h ]] && return 0                       # empty = no password needed at all
+  [[ $h == '!'* || $h == '*'* || $h == x ]] && return 1   # locked / disabled  (NB: [!*] would mean "not *")
+  return 0
+}
+load_akf_patterns() {
+  local line
+  AKF_PATTERNS=()
+  if command -v sshd >/dev/null 2>&1; then
+    mkdir -p /run/sshd 2>/dev/null
+    line=$(sshd -T 2>/dev/null | awk 'tolower($1)=="authorizedkeysfile"{ $1=""; print; exit }')
+  fi
+  if [[ -z $line && -f /etc/ssh/sshd_config ]]; then
+    line=$(cat /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null \
+      | awk 'tolower($1)=="match"{exit} tolower($1)=="authorizedkeysfile"{ $1=""; print; exit }')
+  fi
+  [[ -z ${line// /} || ${line// /} == none ]] && line=".ssh/authorized_keys .ssh/authorized_keys2"
+  read -ra AKF_PATTERNS <<<"$line"
+}
+user_keyfiles() { # USER HOME UID -> every authorized_keys path sshd would read for that user
+  local u=$1 h=$2 id=$3 p
+  ((${#AKF_PATTERNS[@]})) || AKF_PATTERNS=(.ssh/authorized_keys .ssh/authorized_keys2)
+  for p in "${AKF_PATTERNS[@]}" .ssh/authorized_keys .ssh/authorized_keys2; do
+    p=${p//%%/$'\001'}; p=${p//%h/$h}; p=${p//%u/$u}; p=${p//%U/$id}; p=${p//$'\001'/%}
+    [[ $p == /* ]] || p="$h/$p"
+    printf '%s\n' "$p"
+  done | awk '!s[$0]++'
+}
+has_keys() { # USER HOME UID -> 0 if any of its authorized_keys files has a key in it
+  local f
+  while IFS= read -r f; do
+    [[ -f $f ]] && grep -qvE '^[[:space:]]*(#|$)' "$f" 2>/dev/null && return 0
+  done < <(user_keyfiles "$@")
+  return 1
+}
+# Every account as: name<TAB>uid<TAB>gid<TAB>home<TAB>shell<TAB>login-hash (from passwd if it's
+# not "x" — a hash hidden in /etc/passwd — otherwise from shadow; "<none>" = no shadow line)
+acct_table() {
+  awk -F: -v OFS='\t' 'NR==FNR { sh[$1]=$2; has[$1]=1; next }
+    /^[+-]/ || NF < 7 { next }
+    { h = ($2 != "x") ? $2 : (has[$1] ? sh[$1] : "<none>"); print $1, $3, $4, $6, $7, h }' "$SH_F" "$PW_F"
+}
+# Accounts outside the normal human UID range that can actually log in.
+#   prints: sys|high <TAB> name <TAB> uid <TAB> reasons
+find_hidden_accounts() {
+  local n uid gid home shell hash kind why
+  while IFS=$'\t' read -r n uid gid home shell hash; do
+    [[ $uid =~ ^[0-9]+$ ]] || continue
+    ((uid == 0)) && continue                                   # UID 0 is handled separately
+    if ((uid < UID_MIN)); then kind=sys
+    elif ((uid > UID_MAX)); then kind=high
+    else continue; fi
+    why=""
+    [[ $hash == "<none>" ]] && hash='*'
+    pw_usable "$hash" && { [[ -z $hash ]] && why+="${why:+, }has NO password" || why+="${why:+, }has a password"; }
+    has_keys "$n" "$home" "$uid" && why+="${why:+, }has SSH keys"
+    [[ $(awk -F: -v u="$n" '$1==u{print $2; exit}' "$PW_F") != x ]] && why+="${why:+, }password hidden in /etc/passwd"
+    if [[ $kind == sys ]]; then
+      has_shell "$shell" && [[ -n $why ]] || continue           # system account: shell AND a way in
+      why="login shell ${shell:-/bin/sh}, $why"
+    else
+      ((uid == 65534)) && continue                              # nobody: never deleted (shell fixed later)
+      has_shell "$shell" && why="login shell ${shell:-/bin/sh}${why:+, $why}"
+      [[ -n $why ]] || continue
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$kind" "$n" "$uid" "$why"
+  done < <(acct_table)
+}
+# Non-human accounts that still have an interactive shell (name<TAB>uid<TAB>shell)
+find_system_shells() {
+  awk -F: -v OFS='\t' -v min="$UID_MIN" -v max="$UID_MAX" -v ok="$NOLOGIN_SHELLS" '
+    /^[+-]/ || NF < 7 { next }
+    $3 == 0 { next }
+    ($3 < min || $3 > max) && index(ok, " " $7 " ") == 0 { print $1, $3, ($7 == "" ? "(empty = /bin/sh)" : $7) }' "$PW_F"
+}
+find_dup_names() { awk -F: '/^[+-]/{next} {c[$1]++} END{for (n in c) if (c[n] > 1) print n}' "$1"; }
+find_dup_uids() { # uid<TAB>name1,name2,...  (UID 0 left out — handled as root backdoors)
+  awk -F: -v OFS='\t' '/^[+-]/ || NF < 7 {next} $3 != 0 { c[$3]++; n[$3] = n[$3] (n[$3] == "" ? "" : ",") $1 }
+    END { for (u in c) if (c[u] > 1) print u, n[u] }' "$PW_F" | sort -n
+}
+find_dup_gids() { # gid<TAB>name1,name2,...
+  awk -F: -v OFS='\t' '/^[+-]/ || NF < 3 {next} { c[$3]++; n[$3] = n[$3] (n[$3] == "" ? "" : ",") $1 }
+    END { for (g in c) if (c[g] > 1) print g, n[g] }' "$GR_F" | sort -n
+}
+priv_gids() { local g; for g in "${PRIV_GROUP_NAMES[@]}"; do awk -F: -v g="$g" '$1==g{print $3}' "$GR_F"; done | sort -un; }
+# Groups that share a privileged group's GID under another name  (name<TAB>gid<TAB>privileged-name)
+find_priv_gid_clones() {
+  local gid names n pn
+  while IFS=$'\t' read -r gid names; do
+    pn=""; for n in ${names//,/ }; do in_list "$n" "${PRIV_GROUP_NAMES[@]}" && { pn=$n; break; }; done
+    [[ -z $pn ]] && continue
+    for n in ${names//,/ }; do in_list "$n" "${PRIV_GROUP_NAMES[@]}" || printf '%s\t%s\t%s\n' "$n" "$gid" "$pn"; done
+  done < <(find_dup_gids)
+}
+# Accounts (any UID except root) whose PRIMARY group is a privileged one  (name<TAB>gid)
+find_priv_primary() {
+  local pg; pg=" $(priv_gids | tr '\n' ' ') "
+  awk -F: -v OFS='\t' -v pg="$pg" '/^[+-]/ || NF < 7 {next} $1 != "root" && index(pg, " " $4 " ") {print $1, $4}' "$PW_F"
+}
+# gshadow problems: name<TAB>what   (a group password lets anyone "newgrp" into the group;
+# a gshadow admin can add members with gpasswd; gshadow members also count for newgrp)
+find_gshadow_issues() {
+  awk -F: -v OFS='\t' 'NR==FNR { gm[$1] = $4; next }
+    /^[+-]/ { next }
+    $2 != "" && $2 !~ /^[!*]/ && $2 != "x" { print $1, "has a group PASSWORD (anyone who knows it can join with newgrp)" }
+    $3 != ""                               { print $1, "has group administrators (" $3 ") who can add members" }
+    ($1 in gm) && $4 != gm[$1]             { print $1, "member list differs from /etc/group (" $4 " vs " gm[$1] ")" }' "$GR_F" "$GS_F"
+}
+# NSS tricks: users hidden outside /etc/passwd
+find_nss_issues() {
+  local db src
+  for db in passwd group shadow gshadow; do
+    src=$(awk -v d="$db" '$1 == d ":" { $1 = ""; print; exit }' "$NSS_F" 2>/dev/null)
+    for s in $src; do
+      case $s in files|systemd|compat|'[NOTFOUND=return]'|'[SUCCESS=merge]') ;;
+        *) printf 'nsswitch\t%s\t%s\n' "$db" "$s" ;; esac
+    done
+  done
+  grep -nHE '^[+-]' "$PW_F" "$GR_F" "$SH_F" "$GS_F" 2>/dev/null | sed 's/^/compat\t/'
+  for db in passwd group shadow; do
+    [[ -s $EXTRAUSERS_D/$db ]] && printf 'extrausers\t%s\t%s\n' "$db" "$(cut -d: -f1 "$EXTRAUSERS_D/$db" | tr '\n' ' ')"
+  done
+}
+# Names NSS knows that aren't in the flat files (needs a live system; systemd's own
+# synthesized root/nobody and dynamic service users are left out)
+find_getent_extras() {
+  local db=$1 f; [[ $db == passwd ]] && f=$PW_F || f=$GR_F
+  comm -23 <(getent "$db" 2>/dev/null | cut -d: -f1 | sort -u) <(cut -d: -f1 "$f" | sort -u) \
+    | grep -vxE 'root|nobody|nogroup|systemd-.*'
+}
+# Usernames with spaces, non-ASCII look-alike letters, etc. (printed shell-quoted so they're visible)
+find_bad_names() {
+  local n
+  while IFS= read -r n; do
+    [[ $n =~ ^[A-Za-z_][A-Za-z0-9._-]*\$?$ ]] || printf '%q\n' "$n"
+  done < <(LC_ALL=C awk -F: '!/^[+-]/{print $1}' "$PW_F")
+}
+# "bob" vs "Bob" / "b0b" / "bob1": name that looks like one of the authorized names
+lookalike_of() { # NAME AUTH... -> prints the authorized name it imitates
+  local n=$1 a; shift
+  for a in "$@"; do
+    [[ $n == "$a" ]] && continue
+    if [[ ${n,,} == "${a,,}" ]] || (( ${#a} >= 3 && $(lev "${n,,}" "${a,,}") <= 1 )); then printf '%s\n' "$a"; return 0; fi
+  done
+  return 1
+}
+# Rewrite helpers (keep owner/mode: write a temp file, then cat it over the original)
+rewrite_file() { # FILE [awk options...] AWK-PROGRAM   (the program is always the LAST argument)
+  local f=$1; shift
+  local prog=${!#}; set -- "${@:1:$#-1}"
+  awk "$@" "$prog" "$f" >"$f.cptmp" && cat "$f.cptmp" >"$f"; rm -f "$f.cptmp"
+}
+dedupe_names()   { rewrite_file "$1" -F: '!/^[+-]/ && seen[$1]++ { next } { print }'; }   # keep the FIRST line per name
+drop_compat()    { rewrite_file "$1" '!/^[+-]/'; }
+gshadow_sanitize() { # no group passwords, no group admins
+  rewrite_file "$GS_F" 'BEGIN{FS=OFS=":"} /^[+-]/{print; next} { if ($2 != "" && $2 !~ /^[!*]/) $2 = "!"; $3 = ""; print }'
+}
+nss_reset() { # put passwd/group/shadow/gshadow back to local files only (+systemd if it was there)
+  local sys=""; grep -qE '^(passwd|group):.*systemd' "$NSS_F" && sys=" systemd"
+  rewrite_file "$NSS_F" -v sys="$sys" '
+    $1 == "passwd:" || $1 == "group:" { print $1 "         files" sys; next }
+    $1 == "shadow:" || $1 == "gshadow:" { print $1 "         files"; next } { print }'
+}
+# sudoers: /etc/sudoers plus everything it @includes / @includedir's, recursively.
+# (sudo skips files in an includedir whose name ends in ~ or contains a dot.)
+declare -A SUDO_SEEN=()
+sudoers_files() {
+  local f=${1:-/etc/sudoers} kw arg g bn
+  [[ -f $f && -z ${SUDO_SEEN[$f]:-} ]] || return 0
+  SUDO_SEEN[$f]=1; printf '%s\n' "$f"
+  while read -r kw arg; do
+    arg=${arg%\"}; arg=${arg#\"}
+    [[ $arg == /* ]] || arg="$(dirname "$f")/$arg"
+    case $kw in
+      @include|'#include') sudoers_files "${arg//%h/$(hostname -s 2>/dev/null)}" ;;
+      @includedir|'#includedir')
+        for g in "$arg"/*; do bn=${g##*/}; [[ -f $g && $bn != *~ && $bn != *.* ]] && sudoers_files "$g"; done ;;
+    esac
+  done < <(grep -E '^[[:space:]]*[@#]include(dir)?[[:space:]]' "$f" 2>/dev/null)
+}
+# Everyone sudo says can run something (name<TAB>first rule), asked of sudo itself — so
+# aliases, groups, odd include files and GID tricks are all caught.
+find_sudo_capable() {
+  local n out
+  command -v sudo >/dev/null 2>&1 || return 0
+  while IFS= read -r n; do
+    [[ $n == root ]] && continue
+    out=$(sudo -n -l -U "$n" 2>/dev/null | awk '/may run the following commands/{f=1; next} f && NF {sub(/^[[:space:]]+/,""); print; exit}')
+    [[ -n $out ]] && printf '%s\t%s\n' "$n" "$out"
+  done < <(awk -F: '!/^[+-]/{print $1}' "$PW_F")
+}
+# PAM lines that let people in without a real password check  (file:line<TAB>why<TAB>text)
+find_pam_backdoors() {
+  local f
+  for f in "${@:-/etc/pam.d/*}"; do
+    [[ -f $f ]] || continue
+    awk -v F="$f" -v OFS='\t' '
+      { t = $0; sub(/^[[:space:]]+/, "", t) }
+      t == "" || t ~ /^#/ || t ~ /^@include/ { next }
+      { n = split(t, w, /[[:space:]]+/); type = w[1]; sub(/^-/, "", type)
+        if (w[2] ~ /^\[/) { ctl = w[2]; i = 3; while (ctl !~ /\]$/ && i <= n) ctl = ctl " " w[i++]; mod = w[i] } else { ctl = w[2]; mod = w[3] }
+        sub(/.*\//, "", mod)
+        strong = (ctl == "sufficient" || ctl ~ /success=(done|ok)/ || ctl ~ /default=(done|ok)/)
+        if (mod == "pam_permit.so" && type ~ /^(auth|account|password)$/ && ctl != "required" && ctl != "requisite" && ctl != "optional")
+          print F ":" NR, "pam_permit.so with control \"" ctl "\" (succeeds with ANY password)", t
+        else if (mod == "pam_succeed_if.so" && type == "auth" && strong)
+          print F ":" NR, "pam_succeed_if.so as " ctl " (lets matching users in with no password)", t
+        else if (mod == "pam_listfile.so" && type == "auth" && strong && t ~ /sense=allow/)
+          print F ":" NR, "pam_listfile.so sense=allow as " ctl " (no password for listed users)", t
+        else if (mod == "pam_rootok.so" && F !~ /\/(su|su-l|runuser|runuser-l|chfn|chsh|chpasswd|newusers|chage|passwd|polkit-1|sudo|sudo-i)$/ && strong)
+          print F ":" NR, "pam_rootok.so as " ctl " outside su/chsh-type files", t
+        else if (mod == "pam_exec.so" && type ~ /^(auth|account)$/)
+          print F ":" NR, "pam_exec.so runs a program during login", t
+      }' "$f"
+  done
+}
+# PAM modules referenced in /etc/pam.d that no package installed (a planted/trojaned .so)
+find_unowned_pam_modules() {
+  local m p d found
+  for m in $(grep -hvE '^[[:space:]]*#' /etc/pam.d/* 2>/dev/null | grep -oE '(/[^[:space:]]+)?pam_[A-Za-z0-9_]+\.so' | sort -u); do
+    if [[ $m == /* ]]; then [[ -e $m ]] && { pkg_owned "$(readlink -f "$m")" || pkg_owned "$m" || printf '%s\n' "$m"; }; continue; fi
+    found=""
+    for d in /usr/lib/*/security /lib/*/security /usr/lib/security /lib/security /usr/lib64/security; do
+      [[ -e $d/$m ]] || continue; found=1; p=$(readlink -f "$d/$m")
+      pkg_owned "$p" || pkg_owned "$d/$m" || printf '%s\n' "$d/$m"
+    done
+  done | awk '!s[$0]++'
+}
+# Which package owns FILE (tries the merged-/usr twin too); prints the package name
+pkg_of() {
+  local f=$1 alt r
+  for alt in "$f" "$(readlink -f "$f" 2>/dev/null)"; do
+    [[ -z $alt ]] && continue
+    for r in "$alt" "${alt#/usr}" "/usr$alt"; do
+      dpkg-query -S -- "$r" 2>/dev/null | awk -F': ' 'NR==1{sub(/,.*/,"",$1); print $1; f=1} END{exit !f}' && return 0
+    done
+  done
+  return 1
+}
+# Package file whose contents no longer match the package (dpkg --verify) -> 0 if MODIFIED
+pkg_file_modified() {
+  local f=$1 pkg r; pkg=$(pkg_of "$f") || return 1
+  r=$(readlink -f "$f")
+  dpkg --verify "$pkg" 2>/dev/null | awk '{print $NF}' | grep -qxF -e "$f" -e "$r" -e "${r#/usr}" -e "/usr${r#/usr}"
+}
+# Capabilities that amount to root  (file<TAB>caps)
+DANGER_CAPS_RE='cap_setuid|cap_setgid|cap_dac_override|cap_dac_read_search|cap_sys_admin|cap_sys_ptrace|cap_sys_module|cap_chown|cap_fowner|cap_setfcap|cap_sys_rawio|cap_setpcap|^=ep|[[:space:]]=ep|all[=+]'
+find_file_caps() {
+  command -v getcap >/dev/null 2>&1 || return 0
+  getcap -r "${@:-/usr /bin /sbin /lib /opt /home /root /tmp /var /srv /etc}" 2>/dev/null | awk '
+    { if ($2 == "=") { f = $1; $1 = ""; $2 = ""; c = $0 } else { f = $1; $1 = ""; c = $0 }
+      sub(/^[[:space:]]+/, "", c); print f "\t" c }' | awk '!s[$0]++'
+}
+
 # set_conf FILE KEY VALUE [SEP]  — replace first active "KEY..." line (drop duplicates) or append.
 set_conf() {
   local f=$1 k=$2 v=$3 sep=${4- = }
   [[ -f $f ]] || { mkdir -p "$(dirname "$f")"; touch "$f"; }
   awk -v k="$k" -v v="$v" -v sep="$sep" '
     { t=$0; sub(/^[[:space:]]+/,"",t) }
-    index(t,k)==1 { r=substr(t,length(k)+1)
+    index(tolower(t),tolower(k))==1 { r=substr(t,length(k)+1)
       if (r=="" || r ~ /^[[:space:]=:]/) { if(!done){print k sep v; done=1}; next } }
     { print }
     END { if(!done) print k sep v }' "$f" >"$f.cptmp" && cat "$f.cptmp" >"$f"
   rm -f "$f.cptmp"
 }
 
-# ini_set FILE SECTION KEY VALUE [SEP]  — section-aware (gdm, lightdm, smb.conf, my.cnf)
+# ini_set FILE SECTION KEY VALUE [SEP]  — section-aware (gdm, lightdm, sddm, smb.conf, my.cnf)
 ini_set() {
   local f=$1 s=$2 k=$3 v=$4 sep=${5-=}
   [[ -f $f ]] || { mkdir -p "$(dirname "$f")"; touch "$f"; }
@@ -170,6 +538,12 @@ insert_before_first() { # FILE REGEX LINE
   rm -f "$1.cptmp"
 }
 
+# comment_line FILE EXACT_LINE TAG — exact full-line match (lines may contain [ ] . * — not regex-safe)
+comment_line() {
+  awk -v t="$2" -v tag="$3" '$0==t{print "# " $0 "   # " tag; next} {print}' "$1" >"$1.cptmp" && cat "$1.cptmp" >"$1"
+  rm -f "$1.cptmp"
+}
+
 # snapshot paths -> temp dir; restore_snapshot DIR puts them back (rollback)
 snapshot()         { local d p; d=$(mktemp -d /root/cp-snap.XXXXXX); for p in "$@"; do [[ -e $p ]] && cp -a --parents "$p" "$d/"; done; echo "$d"; }
 restore_snapshot() { [[ -d $1 ]] && cp -a "$1/." / ; }
@@ -181,13 +555,13 @@ apt_busy() {
   if command -v fuser >/dev/null 2>&1; then
     fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1
   else
-    pgrep -x 'apt|apt-get|dpkg|aptitude|unattended-upgr' >/dev/null 2>&1
+    pgrep -x 'apt|apt-get|dpkg|aptitude|unattended-upgr|packagekitd' >/dev/null 2>&1
   fi
 }
 wait_for_apt() {
   local n=0
   while apt_busy; do
-    ((n == 0)) && info "Another package manager (probably automatic updates) is running — waiting..."
+    ((n == 0)) && info "Another package manager (automatic updates / Software Updater) is running — waiting..."
     sleep 5; ((n++))
     ((n >= 180)) && { warn "Package manager still busy after 15 minutes; continuing anyway."; break; }
   done
@@ -221,10 +595,20 @@ safe_purge() {
   if apt-get purge "${APT_OPTS[@]}" "$p" >>"$LOG" 2>&1; then
     log "Removed package: $p"; REMOVED_PKGS+=("$p")
     others=$(printf '%s\n' $sim | grep -vxF -- "$p" | tr '\n' ' ')
-    [[ -n $others ]] && info "(apt also removed: $others)"
+    [[ -n $others ]] && { info "(apt also removed: $others)"; review "Note: removing $p also removed: $others"; }
   else
     warn "Failed to remove $p (see log)"
   fi
+}
+
+# A purge can turn a desktop metapackage's dependencies into "auto-removable".
+# Mark anything apt would autoremove as manual, so a later `apt autoremove` is harmless.
+pin_orphans() {
+  local o; mapfile -t o < <(apt-get -s autoremove 2>/dev/null | awk '/^Remv /{print $2}')
+  ((${#o[@]})) || return 0
+  apt-mark manual "${o[@]}" >>"$LOG" 2>&1 \
+    && info "Marked ${#o[@]} orphaned package(s) as manual so 'apt autoremove' can't remove them (list in log)"
+  printf '   orphan kept: %s\n' "${o[@]}" >>"$LOG"
 }
 
 #------------------------------ service helpers -------------------------------
@@ -240,7 +624,7 @@ svc_disable() {
 svc_restart_ok() { systemctl restart "$1" >>"$LOG" 2>&1; sleep 2; systemctl is-active --quiet "$1"; }
 
 #-------------------------------- PAM helpers ---------------------------------
-pam_module_exists() { find /usr/lib /lib/ /usr/lib64 /lib64/ -maxdepth 4 -name "$1" 2>/dev/null | grep -q .; }
+pam_module_exists() { local d; for d in /usr/lib/*/security /lib/*/security /usr/lib/security /lib/security /usr/lib64/security; do [[ -e $d/$1 ]] && return 0; done; return 1; }
 pam_sanity_ok() {
   local f m; local rc=0
   for f in /etc/pam.d/common-auth /etc/pam.d/common-account /etc/pam.d/common-password /etc/pam.d/common-session; do
@@ -257,7 +641,10 @@ pam_sanity_ok() {
 ###############################################################################
 #  PHASE 1 — QUESTIONS (asked up front so the rest runs mostly unattended)
 ###############################################################################
-. /etc/os-release 2>/dev/null
+# Read /etc/os-release as data — never source it (it's a file an attacker could plant code in)
+osr() { sed -n "s/^$1=//p" /etc/os-release 2>/dev/null | head -1 | tr -d "\"'"; }
+ID=$(osr ID); ID_LIKE=$(osr ID_LIKE); VERSION_ID=$(osr VERSION_ID); VERSION_CODENAME=$(osr VERSION_CODENAME)
+UBUNTU_CODENAME=$(osr UBUNTU_CODENAME); PRETTY_NAME=$(osr PRETTY_NAME)
 OS_NAME=${PRETTY_NAME:-unknown}
 CODENAME=${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}
 IS_MINT=false; [[ ${ID:-} == linuxmint || ${ID_LIKE:-} == *mint* ]] && IS_MINT=true
@@ -598,6 +985,17 @@ fi
 
 #--------------------------------- users --------------------------------------
 section "Authorized users (copy them from the README)"
+# ---- tricks that hide accounts from the normal user list ----
+if [[ ${LD_UID_MIN:-1000} != 1000 || ${LD_UID_MAX:-60000} != 60000 ]]; then
+  warn "/etc/login.defs was changed: UID_MIN=${LD_UID_MIN:-?} UID_MAX=${LD_UID_MAX:-?} (normal: 1000 / 60000) — that hides users from tools. This script uses 1000-60000 anyway and resets it."
+fi
+load_akf_patterns
+HIGH_USERS=()
+mapfile -t HIDDEN_RAW < <(find_hidden_accounts)
+for l in "${HIDDEN_RAW[@]}"; do IFS=$'\t' read -r kind n uid why <<<"$l"; [[ $kind == high ]] && HIGH_USERS+=("$n"); done
+((${#HIGH_USERS[@]})) && warn "Account(s) with a UID above $UID_MAX that can log in (hidden from normal user lists): ${HIGH_USERS[*]} — treated like normal users below"
+mapfile -t BADNAMES < <(find_bad_names)
+((${#BADNAMES[@]})) && warn "Usernames with odd characters (spaces, look-alike non-English letters...): ${BADNAMES[*]}"
 mapfile -t HUMAN_USERS < <(human_users)
 echo "Human accounts currently on this machine (UID $UID_MIN-$UID_MAX):"
 printf '   %s\n' "${HUMAN_USERS[@]}"
@@ -663,19 +1061,47 @@ while true; do
   for c in "${TO_CREATE[@]}"; do for d in "${TO_DELETE[@]}"; do
     (( $(lev "${c,,}" "${d,,}") <= 2 )) && echo "${R} !! You typed '$c' (doesn't exist) but '$d' exists and would be DELETED. Typo?${N}"
   done; done
+  for d in "${TO_DELETE[@]}"; do
+    a=$(lookalike_of "$d" "${AUTH_ALL[@]}") && echo "${R} !! '$d' looks like authorized user '$a' — probably an impostor account (it will be DELETED)${N}"
+    in_list "$d" "${HIGH_USERS[@]}" && echo "${R} !! '$d' has UID $(uid_of "$d") (above $UID_MAX — hidden from normal user lists)${N}"
+  done
   echo "${W}----------------------------------------------------------------------${N}"
   ask_yn "Is this plan EXACTLY right?" && break
   echo "OK, enter the lists again."
 done
 
-# Hidden system accounts that have a real shell AND a password (classic hidden backdoor user)
-HIDDEN_DELETE=()
-mapfile -t HIDDEN_USERS < <(awk -F: -v min="$UID_MIN" 'NR==FNR { if ($2 ~ /^\$/) h[$1]=1; next }
-  $3>0 && $3<min && h[$1] && $7 !~ /(nologin|false|sync|shutdown|halt)$/ {print $1}' /etc/shadow /etc/passwd)
-for u in "${HIDDEN_USERS[@]}"; do
+# Hidden system accounts: UID below 1000, but a login shell AND a way in (a password, NO
+# password, an SSH key, or a password hash hidden in /etc/passwd instead of /etc/shadow)
+# A built-in account (www-data, sshd, postgres...) is locked down instead of deleted: deleting it
+# breaks the software that runs as it. Built-in = UID below 100, or created by a package script.
+is_pkg_account() { # NAME UID
+  (( $2 < 100 )) && return 0
+  grep -qsE "(adduser|useradd)[^#]*[[:space:]\"']$1([[:space:]\"']|$)" /var/lib/dpkg/info/*.postinst && return 0
+  grep -qsE "^u[[:space:]]+$1[[:space:]]" /usr/lib/sysusers.d/*.conf
+}
+HIDDEN_DELETE=(); HIDDEN_LOCK=()
+for l in "${HIDDEN_RAW[@]}"; do
+  IFS=$'\t' read -r kind u uid why <<<"$l"
+  [[ $kind == sys ]] || continue
   in_list "$u" "${AUTH_ALL[@]}" && continue
-  ask_yn "System account '$u' (UID $(uid_of "$u")) has a login shell AND a password — likely a hidden user. Delete it?" && HIDDEN_DELETE+=("$u")
+  if is_pkg_account "$u" "$uid"; then
+    ask_yn "Built-in system account '$u' (UID $uid): $why — someone opened it up. LOCK it down (nologin shell, password locked, SSH keys removed)?" && HIDDEN_LOCK+=("$u")
+  elif ask_yn "System account '$u' (UID $uid): $why — likely a hidden user. Delete it?"; then HIDDEN_DELETE+=("$u")
+  else ask_yn "   Lock '$u' down instead (nologin shell, password locked, SSH keys removed)?" && HIDDEN_LOCK+=("$u"); fi
 done
+# Two names, one UID = one account to the kernel (the impostor owns the real user's files/processes)
+DUP_RENUMBER=()
+while IFS=$'\t' read -r duid dnames; do
+  IFS=, read -ra dn <<<"$dnames"; dauth=()
+  for n in "${dn[@]}"; do in_list "$n" "${AUTH_ALL[@]}" && dauth+=("$n"); done
+  warn "UID $duid is shared by: ${dn[*]} — the system treats them as ONE account"
+  for n in "${dn[@]}"; do
+    in_list "$n" "${AUTH_ALL[@]}" "${TO_DELETE[@]}" "${HIDDEN_DELETE[@]}" && continue
+    ask_yn "   Delete '$n' (not in the README, shares UID $duid)?" && HIDDEN_DELETE+=("$n")
+  done
+  ((${#dauth[@]} > 1)) && DUP_RENUMBER+=("${dauth[@]:1}")     # the first keeps the UID; the rest get new ones
+done < <(find_dup_uids)
+((${#DUP_RENUMBER[@]})) && info "Authorized users that will get their own UID: ${DUP_RENUMBER[*]}"
 
 if ${README_OK:-false} && ((${#README_GROUPS[@]})); then
   echo "   README asks for: ${README_GROUPS[*]}"
@@ -751,13 +1177,62 @@ if ${README_OK:-false}; then
 fi
 ask_yn_def "Does the README say to DISABLE IPv6? (normally NO)" "$ipv6def" && DISABLE_IPV6=true
 
+# Other servers images sometimes ship — only asked about if installed.
+echo
+echo "${W}Other servers / apps found on this machine:${N}"
+EXTRA_SERVERS=(
+  "squid|squid|Squid web proxy" "squid-openssl|squid|Squid web proxy" "tinyproxy|tinyproxy|Tinyproxy web proxy"
+  "privoxy|privoxy|Privoxy web proxy" "dnsmasq|dnsmasq|dnsmasq DNS/DHCP server" "isc-dhcp-server|isc-dhcp-server|ISC DHCP server"
+  "minidlna|minidlna|MiniDLNA media server" "icecast2|icecast2|Icecast streaming server" "mosquitto|mosquitto|Mosquitto MQTT broker"
+  "redis-server|redis-server|Redis database server" "memcached|memcached|Memcached server" "mongodb-server|mongodb|MongoDB server"
+  "inspircd|inspircd|InspIRCd IRC server" "ngircd|ngircd|ngIRCd IRC server" "ircd-hybrid|ircd-hybrid|Hybrid IRC server"
+  "tomcat9|tomcat9|Tomcat 9 Java web server" "tomcat10|tomcat10|Tomcat 10 Java web server"
+  "docker.io|docker|Docker container engine" "webmin|webmin|Webmin web admin panel" "usermin|usermin|Usermin web panel"
+  "snmpd|snmpd|SNMP agent" "openvpn|openvpn|OpenVPN (service only)" "rsync|rsync|rsync daemon (service only)"
+)
+SERVER_KEEP=(); SERVER_REMOVE=(); FOUND_EXTRA=0
+for e in "${EXTRA_SERVERS[@]}"; do
+  IFS='|' read -r pkg unit desc <<<"$e"
+  is_installed "$pkg" || continue
+  # openvpn / rsync are normal desktop packages — only a running/enabled *service* matters
+  if [[ $desc == *"(service only)"* ]] && ! systemctl is-enabled --quiet "$unit" 2>/dev/null \
+     && ! systemctl is-active --quiet "$unit" 2>/dev/null; then continue; fi
+  FOUND_EXTRA=1
+  # README hint: mentioned -> you decide; not mentioned -> Enter = No (remove)
+  case $pkg in isc-dhcp-server) kw='dhcp' ;; inspircd|ngircd|ircd-hybrid) kw='irc' ;; mosquitto) kw='mosquitto|mqtt' ;;
+    tomcat*) kw='tomcat' ;; docker.io) kw='docker|container' ;; snmpd) kw='snmp' ;; squid*) kw='squid' ;; *) kw=${desc%% *}; kw=${kw,,} ;; esac
+  hint=""; xdef=""
+  if ${README_OK:-false}; then
+    if grep -qiE "(^|[^a-z])($kw)" "$README_TXT" 2>/dev/null; then hint=" <README mentions it — check>"; else xdef=n; hint=" <README: not mentioned>"; fi
+  fi
+  if ask_yn_def "$desc ($pkg) is installed. Is it REQUIRED by the README?$hint" "$xdef"; then SERVER_KEEP+=("$e"); else SERVER_REMOVE+=("$e"); fi
+done
+# Apps installed outside apt ("check the Software Manager app")
+FLATPAK_REMOVE=(); SNAP_REMOVE=()
+if command -v flatpak >/dev/null 2>&1; then
+  while IFS=$'\t' read -r app name; do
+    [[ -z $app ]] && continue; FOUND_EXTRA=1
+    ask_yn "Flatpak app '${name:-$app}' ($app) is installed. Remove it? (yes unless the README requires it)" && FLATPAK_REMOVE+=("$app")
+  done < <(flatpak list --system --app --columns=application,name 2>/dev/null)
+fi
+if command -v snap >/dev/null 2>&1; then
+  while read -r sname _; do
+    # Ubuntu's own default snaps are never offered for removal
+    case $sname in ''|Name|core|core[0-9]*|snapd|bare|gtk-common-themes|gtk2-common-themes|gnome-[0-9]*|kf5-*|kf6-*|mesa-*|firefox|chromium|thunderbird|snap-store|snapd-desktop-integration|firmware-updater|desktop-security-center|prompting-client|ubuntu-desktop-bootstrap|ubuntu-desktop-installer|cups|lxd) continue ;; esac
+    FOUND_EXTRA=1
+    ask_yn "Snap '$sname' is installed. Remove it? (yes unless the README requires it)" && SNAP_REMOVE+=("$sname")
+  done < <(snap list 2>/dev/null)
+fi
+((FOUND_EXTRA)) || echo "   (none)"
+
+
 echo
 echo "Install updates at the END of the script?"
 echo "   f = FULL upgrade (best for points; 10-40 minutes)"
 echo "   c = critical packages only (bash, sudo, openssl, ssh, kernel, firefox, ...)"
 echo "   s = skip"
 while true; do
-  read -rp "${Y}[?]${N} Choice [f/c/s]: " UPDATE_MODE <"$TTY"; UPDATE_MODE=${UPDATE_MODE,,}
+  read -rp "${Y}[?]${N} Choice [f/c/s]: " UPDATE_MODE <"$TTY" || UPDATE_MODE=s; UPDATE_MODE=${UPDATE_MODE,,}
   [[ $UPDATE_MODE =~ ^[fcs]$ ]] && break
 done
 
@@ -770,16 +1245,34 @@ $NEED_WEB    && EXTRA+="|apache2.*|libapache2-.*|php.*|nginx.*|lighttpd"
 $NEED_MYSQL  && EXTRA+="|mysql-.*|mariadb-.*"
 $NEED_PGSQL  && EXTRA+="|postgresql.*"
 $NEED_DNS    && EXTRA+="|bind9.*"
-$NEED_MAIL   && EXTRA+="|postfix.*|dovecot.*|exim4.*|sendmail.*"
+$NEED_MAIL   && EXTRA+="|postfix.*|dovecot.*|exim4.*|sendmail.*|bsd-mailx"
 $NEED_PRINT  && EXTRA+="|cups.*"
 $NEED_NFS    && EXTRA+="|nfs-kernel-server|nfs-common|rpcbind"
 $NEED_TELNET && EXTRA+="|telnetd|inetutils-telnetd|telnetd-ssl|telnet|inetutils-telnet|openbsd-inetd|xinetd"
 $NEED_VNC    && EXTRA+="|x11vnc|tigervnc.*|tightvncserver|vnc4server|xrdp"
+for e in "${SERVER_KEEP[@]}"; do EXTRA+="|${e%%|*}"; done
 PROTECT_PKG_RE="^(${PROTECT_BASE}${EXTRA})$"
+
+# README-critical services that must end up enabled AND running ("name|units to try")
+CRIT_GROUPS=()
+$NEED_SSH   && CRIT_GROUPS+=("SSH|ssh ssh.socket")
+$NEED_FTP   && CRIT_GROUPS+=("FTP|vsftpd pure-ftpd proftpd")
+$NEED_SAMBA && CRIT_GROUPS+=("Samba|smbd")
+$NEED_WEB   && CRIT_GROUPS+=("Web server|apache2 nginx lighttpd")
+$NEED_MYSQL && CRIT_GROUPS+=("MariaDB/MySQL|mariadb mysql")
+$NEED_PGSQL && CRIT_GROUPS+=("PostgreSQL|postgresql")
+$NEED_DNS   && CRIT_GROUPS+=("DNS (BIND)|named bind9")
+$NEED_MAIL  && CRIT_GROUPS+=("Mail|postfix exim4")
+$NEED_VNC   && CRIT_GROUPS+=("Remote desktop|xrdp x11vnc")
+$NEED_PRINT && CRIT_GROUPS+=("Printing (CUPS)|cups")
+$NEED_NFS   && CRIT_GROUPS+=("NFS|nfs-server nfs-kernel-server")
+for e in "${SERVER_KEEP[@]}"; do IFS='|' read -r pkg unit desc <<<"$e"; CRIT_GROUPS+=("$desc|$unit"); done
 
 echo
 echo "${W}Summary:${N} SSH=$NEED_SSH FTP=$NEED_FTP Samba=$NEED_SAMBA Web=$NEED_WEB MySQL=$NEED_MYSQL PostgreSQL=$NEED_PGSQL"
 echo "         DNS=$NEED_DNS Mail=$NEED_MAIL Print=$NEED_PRINT NFS=$NEED_NFS Telnet=$NEED_TELNET VNC=$NEED_VNC IPv6-off=$DISABLE_IPV6 Updates=$UPDATE_MODE"
+RMLIST="$(for e in "${SERVER_REMOVE[@]}"; do printf '%s ' "${e%%|*}"; done)${FLATPAK_REMOVE[*]} ${SNAP_REMOVE[*]}"
+[[ -n ${RMLIST// /} ]] && echo "         Also removing: $RMLIST"
 ask_yn "Start hardening now?" || exit 0
 review "Answers: SSH=$NEED_SSH FTP=$NEED_FTP Samba=$NEED_SAMBA Web=$NEED_WEB MySQL=$NEED_MYSQL PgSQL=$NEED_PGSQL DNS=$NEED_DNS Mail=$NEED_MAIL Print=$NEED_PRINT NFS=$NEED_NFS"
 review ""
@@ -796,14 +1289,19 @@ cp -a /etc/sudoers "$BACKUP/sudoers.orig"
 info "Restore a file later with:  sudo tar -xzpf $BACKUP/etc.tar.gz -C / etc/path/to/file"
 
 section "Clearing immutable flags (a trick used to block fixes)"
+# An immutable (chattr +i) file silently ignores every edit, so the script would "fix" it and
+# nothing would change. Check everything the script touches — folders too (an immutable
+# /etc/sudoers.d blocks new files) and the SSH key files it empties.
 if command -v lsattr >/dev/null; then
-  for f in /etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/sudoers /etc/sudoers.d/* /etc/hosts \
-           /etc/login.defs /etc/ssh/sshd_config /etc/sysctl.conf /etc/crontab /etc/rc.local /etc/pam.d/* \
-           /etc/apt/sources.list /etc/lightdm/lightdm.conf /etc/gdm3/custom.conf /etc/security/*.conf; do
-    [[ -f $f && ! -L $f ]] || continue
-    a=$(lsattr -d "$f" 2>/dev/null | awk '{print $1}')
-    [[ $a == *i* || $a == *a* ]] && chattr -i -a "$f" 2>>"$LOG" && warn "Removed immutable/append-only flag from $f"
-  done
+  IMMN=0
+  while IFS= read -r line; do
+    a=${line%% *}; f=${line#* }
+    [[ $a == *[ia]* && -e $f ]] || continue
+    is_protected "$f" && continue
+    chattr -i -a -- "$f" 2>>"$LOG" && { warn "Removed immutable/append-only flag from $f"; ((IMMN++)); }
+  done < <(find /etc /root /var/spool/cron /usr/local /usr/bin /usr/sbin /usr/lib/x86_64-linux-gnu/security /boot/grub \
+             /home -maxdepth 4 -xdev \( -type f -o -type d \) -print0 2>/dev/null | xargs -0 -r lsattr -d 2>/dev/null)
+  ((IMMN)) || info "No immutable/append-only files found."
 fi
 
 #--------------------------------- APT ----------------------------------------
@@ -859,8 +1357,12 @@ fix_apt_sources() {
   }
   if [[ -n $CODENAME ]]; then
     if [[ -f $SLD/ubuntu.sources ]] && ! $IS_MINT; then
-      local S="$SLD/ubuntu.sources"
-      if ! grep -qE "^[[:space:]]*Suites:.*${CODENAME}-security" "$S" \
+      local S="$SLD/ubuntu.sources" offs="" u h
+      # an extra stanza pointing at an attacker's server would otherwise survive (this file is "official")
+      for u in $(grep -iE '^[[:space:]]*URIs:' "$S" | sed -E 's/^[^:]*:[[:space:]]*//'); do
+        h=$(line_host "deb $u x y"); [[ -n $h ]] && ! is_off_host "$h" && offs+="$h "; done
+      [[ -n $offs ]] && warn "ubuntu.sources also points at non-Ubuntu servers: $offs— rewriting it with the official servers only"
+      if [[ -n $offs ]] || ! grep -qE "^[[:space:]]*Suites:.*${CODENAME}-security" "$S" \
          || ! grep -qE "^[[:space:]]*Suites:.*${CODENAME}-updates" "$S" \
          || grep -qiE '^[[:space:]]*Enabled:[[:space:]]*no' "$S"; then
         backup_file "$S"
@@ -888,8 +1390,14 @@ EOF
       has_pocket "-updates"  || echo "deb http://archive.ubuntu.com/ubuntu/ ${CODENAME}-updates main restricted universe multiverse" >>"$S"
       has_pocket "-security" || echo "deb http://security.ubuntu.com/ubuntu/ ${CODENAME}-security main restricted universe multiverse" >>"$S"
       log "Official ${CODENAME}, ${CODENAME}-updates and ${CODENAME}-security repositories enabled ($S)"
-      $IS_MINT && ! grep -qsE "^[[:space:]]*deb[[:space:]]+https?://([a-z0-9.-]+\.)?linuxmint\.com" "$S" \
-        && review "[!] Mint repo (packages.linuxmint.com) not found in $S — verify Mint's own repos are present."
+      # Mint's own repo (the "Official Repositories -> Restore the default settings" line)
+      if $IS_MINT && ! grep -qsE "^[[:space:]]*deb[[:space:]]+https?://([a-z0-9.-]+\.)?linuxmint\.com" "$S"; then
+        MINTCN=$(osr VERSION_CODENAME)
+        if [[ -n $MINTCN && $MINTCN != "$CODENAME" ]]; then
+          echo "deb http://packages.linuxmint.com ${MINTCN} main upstream import backport #id:linuxmint_main" >>"$S"
+          log "Restored the official Mint repository (packages.linuxmint.com ${MINTCN}) in $S"
+        else review "[!] Mint repo (packages.linuxmint.com) not found in $S — use Software Sources > Restore the default settings."; fi
+      fi
     fi
   else
     warn "Could not detect the release codename — NOT touching sources.list. Verify it by hand."
@@ -954,8 +1462,27 @@ fix_apt_sources
 { echo "--- ACTIVE APT repositories after cleanup (should be official only, unless README requires more) ---"
   grep -rhsvE '^[[:space:]]*(#|$)' "${APTDIR:-/etc/apt}/sources.list" "${APTDIR:-/etc/apt}/sources.list.d"/*.list 2>/dev/null | sed 's/^/   /'
   grep -rhsE '^[[:space:]]*(URIs|Suites|Enabled):' "${APTDIR:-/etc/apt}/sources.list.d"/*.sources 2>/dev/null | sed 's/^/   /'
+  echo "--- APT signing keys (an unknown key = an attacker-trusted repo) ---"
+  ls -1 /etc/apt/trusted.gpg /etc/apt/trusted.gpg.d/ /etc/apt/keyrings/ 2>/dev/null | sed 's/^/   /'
   echo; } >>"$REPORT"
 wait_for_apt
+# Packages HELD back or pinned below the security updates (attackers hold openssh/sudo/openssl
+# so "apt upgrade" silently skips the fix)
+HELD=$(apt-mark showhold 2>/dev/null | tr '\n' ' ')
+if [[ -n ${HELD// /} ]]; then
+  warn "Packages are HELD back from updates (apt-mark hold): $HELD"
+  ask_yn "   Release the holds so these get updated?" && apt-mark unhold $HELD >>"$LOG" 2>&1 && log "Released apt holds on: $HELD"
+fi
+for f in /etc/apt/preferences /etc/apt/preferences.d/*; do
+  [[ -f $f ]] || continue
+  pkg_owned "$f" && continue
+  bad=$(awk -v RS= '/Pin-Priority:[[:space:]]*-/ || /Pin:[[:space:]]*version/ {gsub(/\n/, " | "); print "   " $0}' "$f")
+  [[ -z $bad ]] && continue
+  warn "APT pin in $f blocks or freezes package versions:"; printf '%s\n' "$bad"
+  review "[!] APT pin in $f: $bad"
+  ask_yn "   Quarantine $f? (yes unless the README asked for this pin)" && quarantine "$f" && log "Quarantined APT pin file $f"
+done
+
 if apt-get update -q >>"$LOG" 2>&1; then
   log "apt-get update OK"; APT_OK=true
 else
@@ -967,17 +1494,78 @@ fi
 #--------------------------------- USERS --------------------------------------
 section "Users & groups"
 REAL_PW_CHANGED=()
+backup_file "$PW_F" "$SH_F" "$GR_F" "$GS_F" "$NSS_F" /etc/login.defs
+# 1) a second line for the same name (the FIRST one wins; the second one hides a different UID/shell)
+for f in "$PW_F" "$SH_F" "$GR_F" "$GS_F"; do
+  mapfile -t dnn < <(find_dup_names "$f"); ((${#dnn[@]})) || continue
+  warn "$f has more than one line for: ${dnn[*]}"
+  for n in "${dnn[@]}"; do awk -F: -v n="$n" '$1==n{print "        line " NR ": " $0}' "$f"; done
+  ask_yn "   Keep only the FIRST line for each of these names in $f?" && { dedupe_names "$f"; log "Removed duplicate entries for ${dnn[*]} from $f"; }
+done
+# 2) users that live OUTSIDE /etc/passwd: NIS compat (+/-) lines, extrausers, LDAP/SSSD/NIS sources
+mapfile -t NSSI < <(find_nss_issues)
+mapfile -t NSSX < <(find_getent_extras passwd; find_getent_extras group)
+if ((${#NSSI[@]} + ${#NSSX[@]})); then
+  warn "Account lookups can see users/groups that are NOT in /etc/passwd or /etc/group:"
+  printf '        %s\n' "${NSSI[@]//$'\t'/  }" ${NSSX[@]:+"visible via getent only: ${NSSX[*]}"}
+  { echo "--- Account sources outside /etc/passwd (nsswitch / compat / extrausers) ---"; printf '   %s\n' "${NSSI[@]//$'\t'/  }" "${NSSX[@]}"; echo; } >>"$REPORT"
+  if ask_yn "   Use ONLY the local files for users/groups (removes +/- lines and extrausers)? (yes unless the README uses LDAP/SSSD/NIS)"; then
+    nss_reset; for f in "$PW_F" "$GR_F" "$SH_F" "$GS_F"; do drop_compat "$f"; done
+    for db in passwd group shadow gshadow; do [[ -s $EXTRAUSERS_D/$db ]] && quarantine "$EXTRAUSERS_D/$db"; done
+    log "User/group lookups now come from /etc/passwd, /etc/group, /etc/shadow only"
+  fi
+fi
+# 3) hashes hidden in /etc/passwd, shadow lines with no user, gshadow passwords/admins/members
+hp=$(awk -F: '!/^[+-]/ && NF>=7 && $2 != "x" {printf "%s ", $1}' "$PW_F")
+[[ -n $hp ]] && warn "Password hash(es) stored directly in /etc/passwd (bypasses /etc/shadow): $hp— moving them to /etc/shadow"
+orph=$(awk -F: 'NR==FNR{p[$1]=1; next} !/^[+-]/ && !($1 in p){printf "%s ", $1}' "$PW_F" "$SH_F")
+[[ -n $orph ]] && warn "/etc/shadow had entries for users that don't exist: $orph— removing them"
+mapfile -t GSI < <(find_gshadow_issues)
+if run pwconv && run grpconv; then info "pwconv/grpconv: passwd/shadow and group/gshadow re-synced"
+else warn "pwconv/grpconv failed — check the account files by hand (pwck -r; grpck -r)"; fi
+if ((${#GSI[@]})); then
+  for l in "${GSI[@]}"; do warn "gshadow: group ${l%%$'\t'*} ${l#*$'\t'}"; done
+  gshadow_sanitize && log "gshadow: removed group passwords and group administrators (members re-synced from /etc/group)"
+fi
+# 4) a tampered login.defs UID/GID range
+if [[ ${LD_UID_MIN:-1000} != 1000 || ${LD_UID_MAX:-60000} != 60000 ]]; then
+  for kv in "UID_MIN 1000" "UID_MAX 60000" "GID_MIN 1000" "GID_MAX 60000"; do set_conf /etc/login.defs "${kv% *}" "${kv#* }" $'\t'; done
+  log "login.defs: UID/GID range reset to 1000-60000"
+fi
 for u in "${TO_CREATE[@]}"; do
   if useradd -m -s /bin/bash "$u" >>"$LOG" 2>&1; then log "Created user $u (listed in README)"; else warn "Could not create user $u"; fi
+done
+# Every authorized user needs a home folder (later, DEFAULT_HOME=no refuses logins without one)
+for u in "${AUTH_ALL[@]}"; do
+  id "$u" &>/dev/null && is_human "$u" || continue
+  h=$(getent passwd "$u" | cut -d: -f6)
+  [[ -n $h && $h != / && ! -d $h ]] || continue
+  if command -v mkhomedir_helper >/dev/null; then mkhomedir_helper "$u" 0027 >>"$LOG" 2>&1
+  else mkdir -p "$h" && cp -rT /etc/skel "$h" && chown -R "$u": "$h" && chmod 750 "$h"; fi
+  [[ -d $h ]] && log "Created missing home folder $h for $u"
 done
 
 for u in "${TO_DELETE[@]}" "${HIDDEN_DELETE[@]}"; do
   [[ $u == "$MAIN_USER" || $u == root || -z $u ]] && continue
   uid=$(uid_of "$u") || continue
-  (( uid >= UID_MIN )) && pkill -KILL -u "$u" 2>/dev/null
+  # never pkill a UID another account also uses (that would kill the REAL user's session — maybe yours)
+  (( uid >= UID_MIN )) && (( $(awk -F: -v i="$uid" '$3==i' /etc/passwd | wc -l) == 1 )) && pkill -KILL -u "$u" 2>/dev/null
   crontab -r -u "$u" 2>/dev/null
   if userdel -f "$u" >>"$LOG" 2>&1; then log "Deleted unauthorized user: $u (home folder kept for forensics)"
   else warn "Failed to delete user $u"; fi
+done
+
+# Built-in system accounts someone opened up: close them again (don't delete — software runs as them)
+for u in "${HIDDEN_LOCK[@]}"; do
+  id "$u" &>/dev/null || continue
+  usermod -s /usr/sbin/nologin "$u" >>"$LOG" 2>&1
+  passwd -l "$u" >>"$LOG" 2>&1
+  h=$(getent passwd "$u" | cut -d: -f6); uidn=$(uid_of "$u")
+  while IFS= read -r kf; do
+    [[ -f $kf ]] && grep -qvE '^[[:space:]]*(#|$)' "$kf" || continue
+    backup_file "$kf"; cp -a "$kf" "$QUAR/$(tr / _ <<<"$kf")" 2>/dev/null; : >"$kf"
+  done < <(user_keyfiles "$u" "$h" "$uidn")
+  log "Locked down system account $u: shell nologin, password locked, SSH keys removed (copies in $QUAR)"
 done
 
 # Users with UID 0 besides root are root backdoors
@@ -996,16 +1584,35 @@ for u in "${UID0_USERS[@]}"; do
   fi
 done
 
-# Primary group tricks (primary GID = sudo/admin/root gives silent admin rights)
-mapfile -t HUMAN_USERS < <(human_users)
-PRIV_GIDS=" 0 $(getent group sudo | cut -d: -f3) $(getent group admin | cut -d: -f3) $(getent group wheel | cut -d: -f3) "
-for u in "${HUMAN_USERS[@]}"; do
-  g=$(id -g "$u")
-  if [[ $PRIV_GIDS == *" $g "* ]]; then
-    getent group "$u" >/dev/null || groupadd "$u"
-    usermod -g "$u" "$u" && log "Changed primary group of $u from privileged GID $g to its own group"
-  fi
+# Authorized users that shared a UID with another authorized user get their own UID
+for u in "${DUP_RENUMBER[@]}"; do
+  id "$u" &>/dev/null || continue
+  olduid=$(uid_of "$u")
+  newuid=$(awk -F: -v min="$UID_MIN" -v max="$UID_MAX" 'BEGIN{m=min-1} $3>m && $3<=max {m=$3} END{print m+1}' /etc/passwd)
+  awk -F: -v OFS=: -v u="$u" -v n="$newuid" '$1==u{$3=n} {print}' /etc/passwd >/etc/passwd.cptmp && cat /etc/passwd.cptmp >/etc/passwd; rm -f /etc/passwd.cptmp
+  h=$(getent passwd "$u" | cut -d: -f6)
+  [[ $h == /home/* && -d $h ]] && find "$h" -xdev -uid "$olduid" -exec chown -h "$newuid" {} + 2>/dev/null
+  log "User $u shared UID $olduid with another account — now has its own UID $newuid"
 done
+
+# Primary group tricks: a primary GID of root/sudo/adm/shadow/disk/... gives silent extra rights.
+# Humans get their own group; system accounts get nogroup.
+while IFS=$'\t' read -r u g; do
+  if is_human "$u"; then
+    getent group "$u" >/dev/null || groupadd "$u"
+    usermod -g "$u" "$u" >>"$LOG" 2>&1 && log "Changed primary group of $u from privileged GID $g to its own group"
+  else
+    usermod -g nogroup "$u" >>"$LOG" 2>&1 && log "Changed primary group of system account $u from privileged GID $g to nogroup"
+  fi
+done < <(find_priv_primary)
+# A group with the SAME GID as sudo/adm/shadow/... gives its members those rights under another name
+while IFS=$'\t' read -r n gid pn; do
+  warn "Group '$n' has GID $gid — the same as '$pn' — so its members ($(getent group "$n" | cut -d: -f4)) silently get '$pn' rights"
+  if ask_yn "   Give group '$n' its own GID?"; then
+    ng=$(awk -F: '{u[$3]=1} END{for (g = 1000; g < 60000; g++) if (!(g in u)) {print g; exit}}' /etc/group)
+    groupmod -o -g "$ng" "$n" >>"$LOG" 2>&1 && log "Group $n moved from shared GID $gid to its own GID $ng" || warn "Could not change GID of $n"
+  fi
+done < <(find_priv_gid_clones)
 
 # Admin groups: only authorized admins
 for g in sudo admin wheel; do
@@ -1015,7 +1622,8 @@ for g in sudo admin wheel; do
     in_list "$m" "${AUTH_ADMINS[@]}" || { gpasswd -d "$m" "$g" >>"$LOG" 2>&1 && log "Removed $m from admin group '$g'"; }
   done
 done
-# Other privileged groups
+# Other privileged groups (re-read the list: users were deleted / renumbered above)
+mapfile -t HUMAN_USERS < <(human_users)
 STD_REMOVE=(adm lpadmin root shadow disk kmem lxd docker)
 ALL_REMOVE=(root shadow disk kmem)
 for u in "${HUMAN_USERS[@]}"; do
@@ -1032,9 +1640,24 @@ done
 for spec in "${GROUP_SPECS[@]}"; do
   g=${spec%%:*}; members=""; [[ $spec == *:* ]] && members=${spec#*:}
   [[ -z $g ]] && continue
+  if in_list "$g" "${PRIV_GROUP_NAMES[@]}" lpadmin sambashare video input; then
+    warn "Group '$g' is a privileged/system group — NOT adding members automatically (admins are handled above). Do it by hand if the README really says so."
+    continue
+  fi
   getent group "$g" >/dev/null || { groupadd "$g" && log "Created group $g"; }
-  IFS=',' read -ra mm <<<"$members"
-  for m in "${mm[@]}"; do [[ -n $m ]] && id "$m" &>/dev/null && usermod -aG "$g" "$m" && log "Added $m to group $g"; done
+  IFS=',' read -ra mm <<<"$members"; valid=()
+  for m in "${mm[@]}"; do
+    [[ -z $m ]] && continue
+    if id "$m" &>/dev/null; then valid+=("$m"); else warn "Group $g: user '$m' doesn't exist — skipped"; fi
+  done
+  ((${#valid[@]})) || continue
+  gid=$(getent group "$g" | cut -d: -f3); [[ $gid =~ ^[0-9]+$ ]] || continue
+  if (( gid >= UID_MIN )); then
+    # like 'gpasswd -M': the group ends up with EXACTLY the members the README lists
+    gpasswd -M "$(IFS=,; echo "${valid[*]}")" "$g" >>"$LOG" 2>&1 && log "Group $g members set to exactly: ${valid[*]}"
+  else
+    for m in "${valid[@]}"; do usermod -aG "$g" "$m" && log "Added $m to group $g"; done
+  fi
 done
 
 # Passwords + aging (chpasswd runs BEFORE the new PAM policy so it can't be rejected)
@@ -1042,11 +1665,11 @@ for u in "${AUTH_ALL[@]}"; do
   id "$u" &>/dev/null && is_human "$u" || continue
   [[ $u == "$MAIN_USER" && $CHANGE_MAIN_PW != true ]] && continue
   if echo "$u:$PW" | chpasswd >>"$LOG" 2>&1; then
-    chage -M 90 -m 7 -W 14 "$u" >>"$LOG" 2>&1
+    chage -M 90 -m 7 -W 7 "$u" >>"$LOG" 2>&1
     REAL_PW_CHANGED+=("$u")
   else warn "Could not set password for $u"; fi
 done
-((${#REAL_PW_CHANGED[@]})) && log "Secure password + aging (max 90/min 7/warn 14) set for: ${REAL_PW_CHANGED[*]}"
+((${#REAL_PW_CHANGED[@]})) && log "Secure password + aging (max 90/min 7/warn 7) set for: ${REAL_PW_CHANGED[*]}"
 
 # Empty password fields
 while IFS=: read -r name hash _; do
@@ -1058,12 +1681,61 @@ while IFS=: read -r name hash _; do
   fi
 done < <(cat /etc/shadow)
 [[ -z $(getent shadow "$MAIN_USER" | cut -d: -f2) ]] && warn "YOUR account has an empty password. Set one with: passwd"
+# System ("auto-created") accounts should be locked — their shadow field should start with ! or *
+while IFS=: read -r name hash _; do
+  [[ -z $name || $name == root ]] && continue
+  sid=$(uid_of "$name") || continue
+  (( sid < UID_MIN || sid > UID_MAX )) || continue
+  is_human "$name" && continue
+  pw_usable "$hash" || continue
+  passwd -l "$name" >>"$LOG" 2>&1 && log "System account $name had a usable password — locked it"
+done < <(cat /etc/shadow)
 
-passwd -l root >>"$LOG" 2>&1 && log "Root account password locked (use sudo)"
+# Password aging for EVERY human account (min 7 / max 90 / warn 7). A password older than
+# ~80 days gets its "last changed" date reset to today, so the new 90-day limit can't
+# expire it mid-round (and, with the 30-day inactivity lock, lock the account).
+today=$(( $(date +%s) / 86400 ))
+for u in $(human_users); do
+  last=$(getent shadow "$u" | cut -d: -f3)
+  if [[ -z $last ]] || { [[ $last != 0 ]] && (( today - last > 80 )); }; then chage -d "$(date +%F)" "$u" >>"$LOG" 2>&1; fi
+  chage -m 7 -M 90 -W 7 "$u" >>"$LOG" 2>&1
+done
+log "Password aging (min 7 / max 90 / warn 7 days) applied to every human account"
+
+# System accounts with an interactive shell (an attacker gives "daemon" bash, then logs in via su/keys)
+while IFS=$'\t' read -r n uid sh; do
+  [[ $n == root ]] && continue
+  in_list "$n" "${AUTH_ALL[@]}" && continue
+  if [[ $n == postgres ]] && $NEED_PGSQL; then info "Keeping postgres's shell (PostgreSQL is required)"; continue; fi
+  if ask_yn "System account '$n' (UID $uid) has an interactive shell ($sh). Change it to /usr/sbin/nologin?"; then
+    usermod -s /usr/sbin/nologin "$n" >>"$LOG" 2>&1 && log "System account $n: shell set to /usr/sbin/nologin"
+    pw_usable "$(getent shadow "$n" | cut -d: -f2)" && passwd -l "$n" >>"$LOG" 2>&1 && log "System account $n: password locked"
+  fi
+done < <(find_system_shells)
+
+# Authorized users must still be able to log in (an image may lock/expire them or give them nologin)
+for u in "${AUTH_ALL[@]}"; do
+  id "$u" &>/dev/null || continue
+  [[ $(passwd -S "$u" 2>/dev/null | awk '{print $2}') == L ]] && { warn "Authorized user $u is LOCKED"; ask_yn "   Unlock $u?" && usermod -U "$u" >>"$LOG" 2>&1 && log "Unlocked $u"; }
+  exp=$(getent shadow "$u" | cut -d: -f8)
+  if [[ $exp =~ ^[0-9]+$ ]] && (( exp <= today )); then warn "Authorized user $u's ACCOUNT has expired"; ask_yn "   Remove the expiry date for $u?" && chage -E -1 "$u" && log "Removed expiry date from $u"; fi
+  sh=$(getent passwd "$u" | cut -d: -f7)
+  if [[ $NOLOGIN_SHELLS == *" $sh "* ]]; then
+    warn "Authorized user $u has shell $sh (can't log in)"
+    ask_yn "   Give $u the normal shell /bin/bash?" && usermod -s /bin/bash "$u" && log "Set $u's shell to /bin/bash"
+  fi
+done
+
+# Users hidden from the login screen (they still exist — this just helps with forensics questions)
+{ echo "--- Accounts hidden from the login screen ---"
+  grep -lsx 'SystemAccount=true' /var/lib/AccountsService/users/* 2>/dev/null | while read -r f; do is_human "${f##*/}" && echo "   [!] ${f##*/} (AccountsService SystemAccount=true)"; done
+  grep -hsE '^[[:space:]]*hidden-(users|shells)[[:space:]]*=' /etc/lightdm/users.conf /etc/lightdm/lightdm.conf /etc/lightdm/lightdm.conf.d/*.conf 2>/dev/null | sed 's/^/   lightdm: /'
+  echo; } >>"$REPORT"
 
 { echo "--- Accounts after changes ---"
   awk -F: -v min="$UID_MIN" '$3>=min || $3==0 {print "  " $1 "  uid=" $3 "  shell=" $7}' /etc/passwd
   echo "  sudo group: $(group_members sudo)"
+  echo "  Odd usernames: ${BADNAMES[*]:-(none)}"
   echo "  Duplicate UIDs: $(awk -F: '{c[$3]++; n[$3]=n[$3] " " $1} END{for(u in c) if(c[u]>1) printf "%s(%s) ", u, n[u]}' /etc/passwd)"
   echo "  Non-default groups (GID>=1000 with no matching user):"
   awk -F: -v min="$UID_MIN" 'NR==FNR{u[$1]=1; next} $3>=min && $3<65534 && !u[$1] {print "     " $0}' /etc/passwd /etc/group
@@ -1079,7 +1751,7 @@ grep -qE '^[[:space:]]*#?[[:space:]]*PASS_MIN_LEN[[:space:]]+[0-9]' /etc/login.d
   && sed -i -E 's/^[[:space:]]*#?[[:space:]]*PASS_MIN_LEN[[:space:]]+[0-9]+.*/PASS_MIN_LEN\t12/' /etc/login.defs
 em=$(awk '/^[[:space:]]*ENCRYPT_METHOD/{print $2}' /etc/login.defs)
 [[ -z $em || $em =~ ^(DES|MD5)$ ]] && set_conf /etc/login.defs ENCRYPT_METHOD SHA512 $'\t'
-log "login.defs: max age 90, min age 7, warn 14 days, 3 login retries"
+log "login.defs: max age 90, min age 7, warn 7 days, 3 login retries"
 
 # Record suspicious PAM lines BEFORE regenerating (forensics + backdoor evidence)
 { echo "--- Suspicious PAM lines found (pam_permit 'sufficient' / pam_exec are classic backdoors) ---"
@@ -1092,6 +1764,18 @@ HAVE_FAILLOCK=false; pam_module_exists pam_faillock.so  && HAVE_FAILLOCK=true
 HAVE_TALLY2=false;   pam_module_exists pam_tally2.so    && HAVE_TALLY2=true
 HAVE_PWHIST=false;   pam_module_exists pam_pwhistory.so && HAVE_PWHIST=true
 
+# A planted profile in /usr/share/pam-configs would be put right back by pam-auth-update below
+for f in /usr/share/pam-configs/*; do
+  [[ -f $f ]] || continue
+  case $(basename "$f") in faillock|faillock_notify) continue ;; esac
+  pkg_owned "$f" && continue
+  warn "PAM profile not installed by any package: $f"
+  sed 's/^/        /' "$f" | head -12
+  if ask_yn "   Quarantine it so pam-auth-update won't add it to the login stack? (yes unless you know what it is)"; then
+    quarantine "$f" && log "Quarantined PAM profile $f"
+  fi
+done
+
 if $HAVE_FAILLOCK; then
   cat >/usr/share/pam-configs/faillock <<'EOF'
 Name: Lock accounts after repeated failed logins (pam_faillock)
@@ -1099,7 +1783,7 @@ Default: yes
 Priority: 0
 Auth-Type: Primary
 Auth:
-        [default=die]   pam_faillock.so authfail deny=5 unlock_time=900
+        [default=die]   pam_faillock.so authfail deny=3 unlock_time=600 fail_interval=900
 EOF
   cat >/usr/share/pam-configs/faillock_notify <<'EOF'
 Name: pam_faillock pre-check and reset counter on success
@@ -1107,14 +1791,14 @@ Default: yes
 Priority: 1024
 Auth-Type: Primary
 Auth:
-        requisite       pam_faillock.so preauth deny=5 unlock_time=900
+        requisite       pam_faillock.so preauth deny=3 unlock_time=600 fail_interval=900
 Account-Type: Primary
 Account:
         required        pam_faillock.so
 EOF
   backup_file /etc/security/faillock.conf
-  set_conf /etc/security/faillock.conf deny 5
-  set_conf /etc/security/faillock.conf unlock_time 900
+  set_conf /etc/security/faillock.conf deny 3
+  set_conf /etc/security/faillock.conf unlock_time 600
   set_conf /etc/security/faillock.conf fail_interval 900
   pam-auth-update --force --enable faillock faillock_notify >>"$LOG" 2>&1
 else
@@ -1127,11 +1811,16 @@ CA=/etc/pam.d/common-auth; CACC=/etc/pam.d/common-account; CPW=/etc/pam.d/common
 # Null passwords must not authenticate
 if [[ -n $(getent shadow "$MAIN_USER" | cut -d: -f2) ]]; then
   sed -i -E 's/[[:space:]]+nullok(_secure)?([[:space:]]|$)/\2/g' "$CA" && log "Removed 'nullok' — empty passwords can no longer log in"
+  for pf in /etc/pam.d/*; do
+    [[ -f $pf && $pf != "$CA" ]] && grep -qE '^[[:space:]]*[^#].*[[:space:]]nullok' "$pf" || continue
+    backup_file "$pf"; sed -i -E '/^[[:space:]]*#/!s/[[:space:]]+nullok(_secure)?([[:space:]]|$)/\2/g' "$pf"
+    log "Removed 'nullok' from $pf"
+  done
 fi
 
 # Lockout on older releases (pam_tally2 exists only on Ubuntu <= 20.04)
 if ! $HAVE_FAILLOCK && $HAVE_TALLY2; then
-  grep -q pam_tally2 "$CA"   || insert_before_first "$CA" '^auth[[:space:]]' 'auth	required	pam_tally2.so onerr=fail deny=5 unlock_time=1800 audit'
+  grep -q pam_tally2 "$CA"   || insert_before_first "$CA" '^auth[[:space:]]' 'auth	required	pam_tally2.so onerr=fail deny=3 unlock_time=600 audit'
   grep -q pam_tally2 "$CACC" || insert_before_first "$CACC" '^account[[:space:]]' 'account	required	pam_tally2.so'
 fi
 
@@ -1166,6 +1855,8 @@ fi
 grep -q pam_pwhistory "$CPW" && sed -i -E '/pam_pwhistory\.so/{s/remember=[0-9]+/remember=5/; /remember=/!s/$/ remember=5/}' "$CPW"
 # pam_unix: remember + minlen (some scoring checks look here), strong hashing
 sed -i -E '/^[[:space:]]*password[[:space:]].*pam_unix\.so/{s/remember=[0-9]+/remember=5/; /remember=/!s/$/ remember=5/; /minlen=/!s/$/ minlen=12/}' "$CPW"
+sed -i -E '/^[[:space:]]*password[[:space:]].*pam_unix\.so/{/ucredit=/!s/$/ ucredit=-1/; /lcredit=/!s/$/ lcredit=-1/; /dcredit=/!s/$/ dcredit=-1/; /ocredit=/!s/$/ ocredit=-1/}' "$CPW"
+sed -i -E '/^[[:space:]]*password[[:space:]].*pam_unix\.so/{s/[[:space:]]+(md5|bigcrypt)([[:space:]]|$)/\2/g}' "$CPW"
 grep -qE '^[[:space:]]*password[[:space:]].*pam_unix\.so.*(sha512|yescrypt)' "$CPW" \
   || sed -i -E '/^[[:space:]]*password[[:space:]].*pam_unix\.so/s/$/ sha512/' "$CPW"
 
@@ -1177,9 +1868,33 @@ for f in /etc/pam.d/*; do
     warn "Disabled PAM backdoor 'auth sufficient pam_permit.so' in $f (lets anyone log in with any password)"
   fi
 done
+# Other ways a PAM line can skip the password check
+while IFS=$'\t' read -r loc why txt; do
+  f=${loc%:*}; n=${loc##*:}
+  warn "PAM: $loc — $why"; echo "        $txt"
+  review "[!] PAM $loc: $why: $txt"
+  if ask_yn "   Comment out this line? (yes unless you know why it's there)"; then
+    backup_file "$f"; snapp=$(snapshot /etc/pam.d)
+    sed -i "${n}s/^/# disabled by CP script: /" "$f"
+    if pam_sanity_ok; then log "Disabled PAM line $loc"; else restore_snapshot "$snapp"; warn "Undid the change to $f (PAM check failed)"; fi
+    rm -rf "$snapp"
+  fi
+done < <(find_pam_backdoors /etc/pam.d/*)
+mapfile -t BADPAM < <(find_unowned_pam_modules)
+for m in "${BADPAM[@]}"; do
+  warn "PAM module not installed by any package: $m (a planted/trojaned module) — used in: $(grep -lsF "${m##*/}" /etc/pam.d/* | tr '\n' ' ')"
+  review "[!] Unpackaged PAM module $m — remove the pam.d lines that load it, then quarantine it"
+done
+PAMMOD=$(dpkg --verify libpam-modules libpam-modules-bin libpam-runtime libpam0g 2>/dev/null | grep -vE '[[:space:]]c[[:space:]]+/' | grep -E '/(security|sbin|bin)/')
+if [[ -n $PAMMOD ]]; then
+  warn "PAM program/module files no longer match their package (trojaned?):"; sed 's/^/        /' <<<"$PAMMOD"
+  if ask_yn "   Reinstall the PAM packages from the repository?"; then
+    wait_for_apt; apt-get install --reinstall "${APT_OPTS[@]}" libpam-modules libpam-modules-bin >>"$LOG" 2>&1 && log "Reinstalled PAM modules"
+  fi
+fi
 
 if pam_sanity_ok; then
-  log "PAM: complexity (12+ chars, upper/lower/digit/symbol), history (5), lockout (5 tries / 15 min) configured"
+  log "PAM: complexity (12+ chars, upper/lower/digit/symbol), history (5), lockout (3 tries / 10 min) configured"
   $HAVE_FAILLOCK && info "Unlock a locked user with:  sudo faillock --user NAME --reset"
   $HAVE_TALLY2 && ! $HAVE_FAILLOCK && info "Unlock a locked user with:  sudo pam_tally2 --user NAME --reset"
 else
@@ -1189,6 +1904,9 @@ fi
 
 #--------------------------------- SUDOERS ------------------------------------
 section "sudoers"
+if ! command -v visudo >/dev/null 2>&1; then
+  warn "sudo is not installed (and couldn't be installed) — sudoers hardening skipped. Fix: apt install sudo"
+else
 sudoers_apply() { # FILE SEDSCRIPT DESCRIPTION — only applied if visudo validates it
   local f=$1 tmp; tmp=$(mktemp)
   cp "$f" "$tmp"; sed -i -E "$2" "$tmp"
@@ -1196,11 +1914,21 @@ sudoers_apply() { # FILE SEDSCRIPT DESCRIPTION — only applied if visudo valida
   if visudo -cf "$tmp" >/dev/null 2>&1; then cat "$tmp" >"$f"; log "$3 ($f)"; rm -f "$tmp"; return 0; fi
   warn "Skipped sudoers edit in $f — it would have broken sudo"; rm -f "$tmp"; return 1
 }
-SUDO_FILES=(/etc/sudoers); for f in /etc/sudoers.d/*; do [[ -f $f && $f != *README ]] && SUDO_FILES+=("$f"); done
+SUDO_SEEN=(); mapfile -t SUDO_FILES < <(sudoers_files /etc/sudoers)
+for f in "${SUDO_FILES[@]}"; do
+  [[ $f == /etc/sudoers || $f == /etc/sudoers.d/* ]] && continue
+  warn "sudoers includes a file OUTSIDE /etc/sudoers.d: $f (a classic place to hide sudo rules) — its rules are checked below"
+done
 for f in "${SUDO_FILES[@]}"; do
   sudoers_apply "$f" 's/NOPASSWD:[[:space:]]*//g' "Removed NOPASSWD (sudo now requires a password)"
   sudoers_apply "$f" 's/,[[:space:]]*!authenticate//g; s/!authenticate[[:space:]]*,[[:space:]]*//g; s/^([[:space:]]*Defaults[^[:space:]]*[[:space:]]+)!authenticate[[:space:]]*$/# \1!authenticate  # disabled by CP script/' \
     "Removed '!authenticate' (sudo now requires a password)"
+  # env_keep += "LD_PRELOAD" lets any sudo-allowed command load attacker code as root;
+  # !env_reset keeps the whole user environment. targetpw/rootpw = sudo asks for ROOT's password.
+  sudoers_apply "$f" '/^[[:space:]]*Defaults.*(env_keep|env_check).*(LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT|PYTHONPATH|PYTHONSTARTUP|PERL5LIB|PERL5OPT|RUBYLIB|BASH_ENV|NODE_OPTIONS|"ENV"|[[:space:]]ENV[[:space:]"=])/s/^/# disabled by CP script: /' \
+    "Disabled a Defaults env_keep line that passes loader/interpreter variables (LD_PRELOAD etc.) through sudo"
+  sudoers_apply "$f" '/^[[:space:]]*Defaults[^#]*(!env_reset|[[:space:],]targetpw|[[:space:],]rootpw|[[:space:],]runaspw|!use_pty|[[:space:]]setenv)/s/^/# disabled by CP script: /' \
+    "Disabled an unsafe Defaults line (!env_reset / targetpw / rootpw / setenv)"
 done
 # Grants to people/groups that shouldn't have them
 for f in "${SUDO_FILES[@]}"; do
@@ -1217,6 +1945,12 @@ for f in "${SUDO_FILES[@]}"; do
                 t=="" || t ~ /^#/ || t ~ /^@include/ || t ~ /^(Defaults|User_Alias|Runas_Alias|Host_Alias|Cmnd_Alias|Cmd_Alias)/ {next}
                 t ~ /=/ {print NR ":" $0}' "$f")
 done
+# /etc/sudoers must still read /etc/sudoers.d (our hardening file lives there)
+grep -qE '^[[:space:]]*[@#]includedir[[:space:]]+/etc/sudoers\.d' /etc/sudoers \
+  || sudoers_apply /etc/sudoers '$a @includedir /etc/sudoers.d' "Restored missing '@includedir /etc/sudoers.d'"
+# The sudo group must keep admin rights — attackers delete this rule so real admins lose sudo
+SUDO_GROUP_RULE=""
+grep -hqE '^[[:space:]]*%sudo[[:space:]]+ALL[[:space:]]*=' /etc/sudoers /etc/sudoers.d/* 2>/dev/null || SUDO_GROUP_RULE='%sudo   ALL=(ALL:ALL) ALL'
 chown root:root "${SUDO_FILES[@]}"; chmod 440 "${SUDO_FILES[@]}"
 # Hardening Defaults (logged, pty-isolated, no password echo, short timeout).
 SUDOH=/etc/sudoers.d/99-cp-hardening
@@ -1233,26 +1967,137 @@ Defaults        timestamp_timeout=15
 Defaults        passwd_tries=3
 Defaults        passwd_timeout=1
 SUDOEOF
+[[ -n $SUDO_GROUP_RULE ]] && echo "$SUDO_GROUP_RULE" >>"$SUDOH"
 chmod 440 "$SUDOH"
-if visudo -cf "$SUDOH" >/dev/null 2>&1; then log "sudoers hardening: use_pty, command logging (/var/log/sudo.log), no visible password, 15-min timeout"
+if visudo -cf "$SUDOH" >/dev/null 2>&1; then
+  log "sudoers hardening: use_pty, command logging (/var/log/sudo.log), no visible password, 15-min timeout"
+  [[ -n $SUDO_GROUP_RULE ]] && warn "The '%sudo ALL=(ALL:ALL) ALL' rule was missing (admins had no sudo) — restored it"
 else rm -f "$SUDOH"; warn "sudoers hardening drop-in failed validation — skipped"; fi
 
 if ! visudo -c >>"$LOG" 2>&1; then
-  cp -a "$BACKUP/sudoers.orig" /etc/sudoers
+  [[ -f $BACKUP/sudoers.orig ]] && cp -a "$BACKUP/sudoers.orig" /etc/sudoers
   [[ -d $BACKUP/sudoers.d.orig ]] && cp -a "$BACKUP/sudoers.d.orig/." /etc/sudoers.d/
   warn "sudoers failed validation — restored originals"
 fi
-{ echo "--- Active sudoers rules ---"; grep -hvE '^[[:space:]]*(#|$)' "${SUDO_FILES[@]}" | sed 's/^/   /'; echo; } >>"$REPORT"
+{ echo "--- Active sudoers rules ---"; grep -hvE '^[[:space:]]*(#|$)' "${SUDO_FILES[@]}" "$SUDOH" 2>/dev/null | sed 's/^/   /'; echo; } >>"$REPORT"
+fi
+
+# Lock root ONLY once sudo really gives you full admin rights — otherwise root may be your
+# only way back in. ('sudo -l -U' asks sudo itself, so a deleted %sudo rule is caught too.)
+if command -v sudo >/dev/null 2>&1 && sudo -l -U "$MAIN_USER" 2>/dev/null | grep -qE "$SUDO_ALL_RE"; then
+  passwd -l root >>"$LOG" 2>&1 && log "Root account password locked (use sudo)"
+else
+  warn "Root was NOT locked: sudo doesn't give $MAIN_USER full admin rights yet. Fix sudo first, then run: passwd -l root"
+fi
+
+#--------------------- OTHER ADMIN-RIGHTS BACKDOORS ---------------------------
+section "Other admin-rights backdoors (sudo check, polkit, doas, capabilities, shells)"
+# 1) Ask sudo ITSELF who can run what. This catches every trick at once: aliases, odd include
+#    files, group-name and GID games, rules for users that exist only via NSS...
+if command -v sudo >/dev/null 2>&1; then
+  SC=0
+  while IFS=$'\t' read -r n rule; do
+    in_list "$n" "${AUTH_ADMINS[@]}" && continue
+    ((SC++))
+    warn "sudo still lets '$n' (NOT an authorized admin) run: $rule"
+    review "      find the rule:  sudo -l -U $n   and   grep -rn -e '$n' -e '%' ${SUDO_FILES[*]}"
+  done < <(find_sudo_capable)
+  ((SC)) && warn "Fix the rules above with visudo, then re-check with: sudo -l -U NAME" || log "sudo check: only authorized administrators can use sudo"
+fi
+
+# 2) polkit: rules that make GUI/pkexec admin prompts pass without a password, or add admins
+PK_FILES=()
+while IFS= read -r f; do
+  [[ -f $f ]] || continue
+  if ! pkg_owned "$f"; then PK_FILES+=("$f")
+  elif grep -qE 'unix-user:|polkit\.Result\.YES|Result(Any|Inactive|Active)=yes' "$f" && pkg_file_modified "$f"; then PK_FILES+=("$f"); fi
+done < <(find /etc/polkit-1 /var/lib/polkit-1 /usr/share/polkit-1/rules.d /usr/local/share/polkit-1 -xdev -type f \
+           \( -name '*.rules' -o -name '*.pkla' -o -name '*.conf' \) 2>/dev/null)
+PKCH=0
+for f in "${PK_FILES[@]}"; do
+  if grep -qE 'polkit\.Result\.YES|Result(Any|Inactive|Active)[[:space:]]*=[[:space:]]*yes|AdminIdentities.*unix-user|addAdminRule' "$f"; then
+    warn "polkit rule that grants rights without a password / adds admins (not from a package, or modified): $f"
+    grep -nE 'Identity|Result|AdminIdentities|return|addAdminRule|subject' "$f" | head -8 | sed 's/^/        /'
+    review "[!] polkit backdoor candidate: $f"
+    ask_yn "   Quarantine it?" && quarantine "$f" && { log "Quarantined polkit rule $f"; ((PKCH++)); }
+  else review "Unpackaged polkit file (no grant found — check it): $f"; fi
+done
+((PKCH)) && run systemctl try-restart polkit
+{ echo "--- polkit admin identities (who counts as 'admin' for GUI password prompts) ---"
+  grep -hsE 'AdminIdentities|addAdminRule' -A3 /etc/polkit-1/localauthority.conf.d/* /etc/polkit-1/rules.d/* /usr/share/polkit-1/rules.d/* 2>/dev/null | sed 's/^/   /'
+  echo; } >>"$REPORT"
+
+# 3) doas: a second "sudo" that none of the sudoers checks look at
+for f in /etc/doas.conf /usr/local/etc/doas.conf; do
+  [[ -f $f ]] || continue
+  warn "doas is configured ($f) — a second sudo that the sudoers checks don't see:"
+  grep -vE '^[[:space:]]*(#|$)' "$f" | sed 's/^/        /'
+  ask_yn "   Quarantine $f? (yes unless the README needs doas)" && quarantine "$f" && log "Quarantined $f"
+done
+
+# 4) File capabilities: cap_setuid on python/perl/vim/tar = a root shell with no SUID bit to find
+command -v getcap >/dev/null 2>&1 || apt_install libcap2-bin >/dev/null 2>&1
+NEVER_CAP_RE='/((ba|da|z|k|c|tc|fi|r)?sh|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node(js)?|lua[0-9.]*|tclsh[0-9.]*|gdb|vim?|vim\.[a-z]+|nano|emacs|less|more|g?awk|mawk|sed|find|tar|cp|mv|dd|env|xargs|rsync|curl|wget|nc(\.[a-z]+)?|ncat|netcat|socat|nmap|tcpdump|openssl|base64|zip|unzip|git|make|docker|busybox|chmod|chown|install|tee)$'
+CAPN=0
+while IFS=$'\t' read -r f caps; do
+  grep -qE -- "$DANGER_CAPS_RE" <<<"$caps" || continue
+  rf=$(readlink -f -- "$f")
+  if [[ $rf =~ $NEVER_CAP_RE ]] || ! pkg_owned "$rf"; then
+    warn "Capability backdoor: $f has '$caps' (root powers without a SUID bit)"
+    if [[ $rf =~ $NEVER_CAP_RE ]] || ask_yn "   Remove the capabilities from $f? (no package installed it)"; then
+      setcap -r "$rf" 2>>"$LOG" && { log "Removed capabilities ($caps) from $rf"; ((CAPN++)); }
+    fi
+  else review "Capabilities on a packaged file (normally fine): $f  $caps"; fi
+done < <(find_file_caps)
+((CAPN)) || info "No capability backdoors found."
+{ echo "--- All file capabilities (getcap -r) ---"; find_file_caps | sed $'s/\t/  /; s/^/   /'; echo; } >>"$REPORT"
+
+# 5) Shells: rogue /etc/shells entries, and a "nologin" that's really a shell
+if [[ -f /etc/shells ]]; then
+  mapfile -t SHL </etc/shells
+  for sh in "${SHL[@]}"; do
+    [[ -z $sh || $sh == \#* ]] && continue
+    [[ -e $sh ]] && pkg_owned "$(readlink -f -- "$sh")" && continue
+    warn "/etc/shells lists '$sh' — it doesn't exist or no package installed it"
+    if ask_yn "   Remove it from /etc/shells?"; then backup_file /etc/shells; comment_line /etc/shells "$sh" "removed by CP script"; log "Removed $sh from /etc/shells"; fi
+  done
+fi
+BAD_BINS=()
+for b in /usr/sbin/nologin /bin/false /bin/true /bin/bash /bin/dash /usr/bin/sudo /bin/su /usr/bin/passwd /usr/sbin/sshd /bin/login /usr/bin/login; do
+  [[ -e $b ]] || continue
+  rb=$(readlink -f -- "$b")
+  case $b in */nologin|*/false|*/true)
+    if [[ ${rb##*/} != "${b##*/}" ]]; then
+      warn "$b is really $rb — a renamed program (every 'locked' account can log in!)"; BAD_BINS+=("$(pkg_of "$b")"); continue
+    fi ;;
+  esac
+  if pkg_file_modified "$b"; then warn "$b does NOT match its package (replaced / trojaned)"; BAD_BINS+=("$(pkg_of "$b")"); fi
+done
+mapfile -t BAD_BINS < <(printf '%s\n' "${BAD_BINS[@]}" | awk 'NF && !s[$0]++')
+if ((${#BAD_BINS[@]})) && ask_yn "Reinstall ${BAD_BINS[*]} from the repository (restores the real programs)?"; then
+  wait_for_apt; apt-get install --reinstall "${APT_OPTS[@]}" "${BAD_BINS[@]}" >>"$LOG" 2>&1 && log "Reinstalled ${BAD_BINS[*]}" || warn "Reinstall failed (offline?)"
+fi
 
 #------------------------------- LOGIN SCREEN ---------------------------------
-section "Login screen (guest account, auto-login)"
+section "Login screen (auto-login, guest, root login)"
 if [[ -d /etc/gdm3 ]]; then
-  G3=/etc/gdm3/custom.conf; backup_file "$G3"
-  ini_set "$G3" daemon AutomaticLoginEnable false
-  ini_set "$G3" daemon TimedLoginEnable false
-  ini_set "$G3" security AllowRoot false
-  ini_set "$G3" security DisallowTCP true
-  log "GDM: automatic/timed login disabled, root login disabled (applies at next login)"
+  # Ubuntu's GDM reads /etc/gdm3/custom.conf (Debian's name, daemon.conf, is also fixed if present)
+  GDMCONFS=(/etc/gdm3/custom.conf); [[ -f /etc/gdm3/daemon.conf ]] && GDMCONFS+=(/etc/gdm3/daemon.conf)
+  for G3 in "${GDMCONFS[@]}"; do
+    backup_file "$G3"
+    ini_set "$G3" daemon AutomaticLoginEnable false
+    ini_set "$G3" daemon TimedLoginEnable false
+    ini_set "$G3" daemon AutomaticLogin ""
+    ini_set "$G3" daemon TimedLogin ""
+    ini_set "$G3" security AllowRoot false
+    ini_set "$G3" security DisallowTCP true
+  done
+  GD=/etc/gdm3/greeter.dconf-defaults; backup_file "$GD"
+  ini_set "$GD" "org/gnome/login-screen" disable-user-list true
+  ini_set "$GD" "org/gnome/login-screen" disable-restart-buttons true
+  # compile the greeter settings (the safe half of 'dpkg-reconfigure gdm3' — offered in full at the end)
+  [[ -x /usr/share/gdm/generate-config ]] && run /usr/share/gdm/generate-config
+  log "GDM (${GDMCONFS[*]}): auto/timed login off, root login off, user list + restart buttons hidden (applies after reboot)"
 fi
 if [[ -d /etc/lightdm ]] || is_installed lightdm; then
   LD=/etc/lightdm/lightdm.conf; backup_file "$LD"
@@ -1266,7 +2111,7 @@ if [[ -d /etc/lightdm ]] || is_installed lightdm; then
     ini_set "$LD" "$s" greeter-hide-users true
     ini_set "$LD" "$s" greeter-show-manual-login true
   done
-  for f in /etc/lightdm/lightdm.conf.d/*.conf; do
+  for f in /etc/lightdm/lightdm.conf.d/*.conf /usr/share/lightdm/lightdm.conf.d/*.conf; do
     [[ -f $f ]] || continue
     if grep -qE '^[[:space:]]*(autologin-user[[:space:]]*=[[:space:]]*[^[:space:]]|allow-guest[[:space:]]*=[[:space:]]*true)' "$f"; then
       backup_file "$f"; sed -i -E 's/^([[:space:]]*(autologin-user[[:space:]]*=|allow-guest[[:space:]]*=[[:space:]]*true).*)$/# \1  # disabled by CP script/' "$f"
@@ -1275,24 +2120,47 @@ if [[ -d /etc/lightdm ]] || is_installed lightdm; then
   done
   log "LightDM: guest account and auto-login disabled (applies at next login)"
 fi
+if is_installed sddm; then
+  SD=/etc/sddm.conf; backup_file "$SD"
+  ini_set "$SD" Autologin User ""
+  ini_set "$SD" Autologin Session ""
+  for f in /etc/sddm.conf.d/*.conf; do
+    [[ -f $f ]] && grep -qE '^[[:space:]]*User[[:space:]]*=[[:space:]]*[^[:space:]]' "$f" \
+      && { backup_file "$f"; sed -i -E 's/^([[:space:]]*User[[:space:]]*=.*)$/# \1  # disabled by CP script/' "$f"; log "Disabled SDDM auto-login in $f"; }
+  done
+  log "SDDM: auto-login disabled"
+fi
 
-#-------------------------------- FIREWALL ------------------------------------
 #-------------------------- ADVANCED LOGIN CONFIGS ----------------------------
-section "Advanced login hardening (su, idle timeout, console)"
+section "Advanced login hardening (su, idle timeout, banners)"
 # Authorized-use banners (also referenced by the SSH 'Banner' directive)
 BANNER='Authorized access only. All activity is logged and monitored. Disconnect now if you are not an authorized user.'
 for b in /etc/issue /etc/issue.net; do printf '%s\n' "$BANNER" >"$b"; chmod 644 "$b"; chown root:root "$b"; done
+# Strip kernel-version disclosure from the dynamic MOTD
+[[ -x /etc/update-motd.d/10-uname ]] && chmod -x /etc/update-motd.d/10-uname 2>/dev/null
+log "Legal login banner set in /etc/issue and /etc/issue.net"
 
-# Restrict 'su' to members of the sudo group (pam_wheel) so a standard user can't escalate
+# Restrict 'su' to members of the sudo group (pam_wheel) so a standard user can't escalate.
+# /etc/pam.d/su has commented pam_wheel examples; only the first
+# "required" one becomes active, placed after pam_rootok so root can still su.
 SU=/etc/pam.d/su
+WHEEL_LINE='auth       required   pam_wheel.so use_uid group=sudo'
 if [[ -f $SU ]] && pam_module_exists pam_wheel.so; then
   backup_file "$SU"
-  if grep -qE '^[[:space:]]*#?[[:space:]]*auth[[:space:]]+required[[:space:]]+pam_wheel\.so' "$SU"; then
-    sed -i -E 's@^[[:space:]]*#?[[:space:]]*auth[[:space:]]+required[[:space:]]+pam_wheel\.so.*@auth       required   pam_wheel.so use_uid group=sudo@' "$SU"
-  else
-    sed -i '1i auth       required   pam_wheel.so use_uid group=sudo' "$SU"
+  if grep -qE '^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_wheel\.so.*trust' "$SU"; then
+    warn "/etc/pam.d/su had 'pam_wheel.so trust' (passwordless su for a group) — disabled"
   fi
-  log "su restricted to members of the 'sudo' group (pam_wheel)"
+  awk -v wl="$WHEEL_LINE" '
+    /^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_wheel\.so.*trust/ { print "# " $0 "   # disabled by CP script"; next }
+    !done && /^[[:space:]]*#?[[:space:]]*auth[[:space:]]+required[[:space:]]+pam_wheel\.so/ && !/deny/ { print wl; done=1; next }
+    { print }' "$SU" >"$SU.cptmp"
+  if ! grep -qxF "$WHEEL_LINE" "$SU.cptmp"; then
+    awk -v wl="$WHEEL_LINE" '{ print } !d && /^[[:space:]]*auth[[:space:]].*pam_rootok\.so/ { print wl; d=1 }' "$SU.cptmp" >"$SU.cptmp2" \
+      && mv "$SU.cptmp2" "$SU.cptmp"
+  fi
+  if grep -qxF "$WHEEL_LINE" "$SU.cptmp"; then cat "$SU.cptmp" >"$SU"; log "su restricted to members of the 'sudo' group (pam_wheel)"
+  else warn "Couldn't place pam_wheel in $SU (no pam_rootok line?) — left unchanged"; fi
+  rm -f "$SU.cptmp" "$SU.cptmp2"
 fi
 
 # Idle-session auto-logout (15 min) for interactive shells
@@ -1313,20 +2181,20 @@ set_conf /etc/login.defs USERGROUPS_ENAB yes $'\t'
 set_conf /etc/login.defs DEFAULT_HOME no $'\t'
 set_conf /etc/login.defs LOG_UNKFAIL_ENAB no $'\t'
 
-# securetty: never allow root login over a network (pts) tty
+# securetty: strip network (pts/ssh) ttys from it
 if [[ -f /etc/securetty ]]; then
   backup_file /etc/securetty
   sed -i -E '/^[[:space:]]*(pts\/?[0-9]*|ssh)[[:space:]]*$/d' /etc/securetty
   info "Removed any pts/ssh entries from /etc/securetty"
 fi
-# pam_securetty should guard console root login
-grep -rqsE '^[[:space:]]*auth[[:space:]]+required[[:space:]]+pam_securetty\.so' /etc/pam.d/login ||   review "Consider confirming console root login is restricted (pam_securetty in /etc/pam.d/login)."
 
 { echo "--- Login config summary ---"
   echo "   su group       : $(getent group sudo | cut -d: -f4)"
   echo "   TMOUT          : 900s (idle auto-logout)"
   echo "   Password aging : $(awk '/^PASS_MAX_DAYS/{print $2}' /etc/login.defs) max / $(awk '/^PASS_MIN_DAYS/{print $2}' /etc/login.defs) min days"
   echo; } >>"$REPORT"
+
+#-------------------------------- FIREWALL ------------------------------------
 
 section "Firewall (UFW)"
 is_installed ufw || apt_install ufw
@@ -1336,7 +2204,20 @@ ssh_ports() {
   echo "${p:-22}"
 }
 if command -v ufw >/dev/null; then
-  { echo "--- UFW rules BEFORE the script (look for odd 'allow' ports) ---"; ufw status numbered 2>&1; echo; } >>"$REPORT"
+  { echo "--- UFW rules BEFORE the script (look for odd 'allow' ports) ---"; ufw status numbered 2>&1
+    echo "--- Raw firewall rules (iptables-save / nft) BEFORE the script ---"
+    { iptables-save 2>/dev/null; nft list ruleset 2>/dev/null; } | head -150 | sed 's/^/   /'; echo; } >>"$REPORT"
+  for uf in /etc/ufw/before.rules /etc/ufw/before6.rules /etc/ufw/after.rules /etc/ufw/after6.rules /etc/ufw/user.rules /etc/ufw/user6.rules; do
+    [[ -f $uf ]] && grep -nE 'ACCEPT' "$uf" 2>/dev/null | grep -E -- '--dport|-s [0-9]' | grep -vE 'dport (67|68|546|547|5353|1900)\b' | sed "s|^|   $uf:|"
+  done >"$BACKUP/ufw-accepts.txt"
+  if [[ -s $BACKUP/ufw-accepts.txt ]]; then review "--- ACCEPT rules found in UFW's rule files (planted open ports?) ---"; cat "$BACKUP/ufw-accepts.txt" >>"$REPORT"; review ""; fi
+  OLD_RULES=$(ufw status numbered 2>/dev/null | grep -cE '^\[ *[0-9]+\]')
+  if (( OLD_RULES > 0 )); then
+    echo "${Y}   UFW already has $OLD_RULES rule(s):${N}"; ufw status numbered 2>/dev/null | grep -E '^\[' | sed 's/^/      /'
+    if ask_yn "   Reset UFW (delete ALL these rules — backed up by ufw — then add back only what the README needs)?"; then
+      run ufw --force reset && log "UFW reset — removed $OLD_RULES pre-existing rule(s) (an attacker's 'allow' ports go with them)"
+    fi
+  fi
   [[ -f /etc/default/ufw ]] && sed -i 's/^IPV6=.*/IPV6=yes/' /etc/default/ufw
   run ufw default deny incoming; run ufw default allow outgoing; run ufw default deny routed
   allow() { run ufw allow "$@" && info "Firewall allows $*"; }
@@ -1361,8 +2242,10 @@ fi
 
 #--------------------------------- SYSCTL -------------------------------------
 section "Kernel & network hardening (sysctl)"
+DOCKER_NEEDED=false; for e in "${SERVER_KEEP[@]}"; do [[ ${e%%|*} == docker.io ]] && DOCKER_NEEDED=true; done
 backup_file /etc/sysctl.conf /etc/sysctl.d
-CPSYSCTL=/etc/sysctl.d/99-cyberpatriot.conf
+CPSYSCTL=/etc/sysctl.d/99-zzz-cyberpatriot.conf   # sorts after 99-sysctl.conf
+rm -f /etc/sysctl.d/99-cyberpatriot.conf
 
 SYSCTLS=(
   # --- address space / kernel hardening ---
@@ -1374,6 +2257,7 @@ SYSCTLS=(
   "kernel.core_uses_pid=1"
   "kernel.kexec_load_disabled=1"         # block loading a new kernel at runtime
   "kernel.unprivileged_bpf_disabled=1"   # no unprivileged eBPF
+  "dev.tty.ldisc_autoload=0"             # no auto-loading old TTY line disciplines (kernel exploit path)
   "net.core.bpf_jit_harden=2"
   "fs.suid_dumpable=0"                   # no core dumps from setuid programs
   "fs.protected_hardlinks=1"
@@ -1434,9 +2318,12 @@ SYSCTLS=(
   "net.ipv4.conf.all.bootp_relay=0"
   # --- memory / misc ---
   "vm.mmap_min_addr=65536"
-  "kernel.panic_on_oops=1"
 )
 $DISABLE_IPV6 && SYSCTLS+=("net.ipv6.conf.all.disable_ipv6=1" "net.ipv6.conf.default.disable_ipv6=1" "net.ipv6.conf.lo.disable_ipv6=1")
+if $DOCKER_NEEDED; then
+  info "Docker is required: leaving IP forwarding on (containers need it)"
+  _s=(); for kv in "${SYSCTLS[@]}"; do [[ ${kv// /} == net.ipv4.ip_forward=* || ${kv// /} == net.ipv6.conf.all.forwarding=* ]] || _s+=("$kv"); done; SYSCTLS=("${_s[@]}")
+fi
 
 # Write to the canonical file (grep-friendly) AND a high-precedence drop-in,
 # and comment out any conflicting value already set in an editable sysctl dir.
@@ -1444,6 +2331,7 @@ $DISABLE_IPV6 && SYSCTLS+=("net.ipv6.conf.all.disable_ipv6=1" "net.ipv6.conf.def
 for kv in "${SYSCTLS[@]}"; do
   kv=${kv%%#*}; kv=${kv// /}; [[ -z $kv ]] && continue
   k=${kv%%=*}; v=${kv#*=}; kre=${k//./\\.}
+  if ${DOCKER_NEEDED:-false} && [[ $k == net.ipv4.ip_forward || $k == net.ipv6.conf.all.forwarding ]]; then info "Leaving $k alone (Docker is required and needs it)"; continue; fi
   set_conf /etc/sysctl.conf "$k" "$v"
   echo "$k = $v" >>"$CPSYSCTL"
   for f in /etc/sysctl.d/*.conf /run/sysctl.d/*.conf /usr/local/lib/sysctl.d/*.conf; do
@@ -1454,8 +2342,22 @@ for kv in "${SYSCTLS[@]}"; do
     fi
   done
 done
+# perf_event_paranoid: at least 2 (Ubuntu ships 4 — never LOWER it)
+pep=$(sysctl -n kernel.perf_event_paranoid 2>/dev/null)
+[[ $pep =~ ^-?[0-9]+$ ]] && (( pep < 2 )) && echo "kernel.perf_event_paranoid = 2" >>"$CPSYSCTL"
 chmod 644 "$CPSYSCTL"
 run sysctl --system
+# "all"/"default" don't cover interfaces that already exist for every key (send_redirects is OR'ed
+# per interface) — switch them off on each live interface too
+for d in /proc/sys/net/ipv4/conf/*/; do
+  i=${d%/}; i=${i##*/}; [[ $i == all || $i == default ]] && continue
+  for k in send_redirects accept_redirects secure_redirects accept_source_route; do [[ -w $d$k ]] && echo 0 >"$d$k" 2>/dev/null; done
+  $DOCKER_NEEDED || { [[ -w ${d}forwarding ]] && [[ $i != docker* && $i != br-* ]] && echo 0 >"${d}forwarding" 2>/dev/null; }
+done
+for d in /proc/sys/net/ipv6/conf/*/; do
+  i=${d%/}; i=${i##*/}; [[ $i == all || $i == default ]] && continue
+  for k in accept_redirects accept_source_route; do [[ -w $d$k ]] && echo 0 >"$d$k" 2>/dev/null; done
+done
 
 # VERIFY every value actually took effect. This is the real guarantee: it catches
 # an override from ANY source (e.g. /usr/lib/sysctl.d or an attacker drop-in) that
@@ -1497,19 +2399,30 @@ if $NEED_SSH; then
   is_installed openssh-server || apt_install openssh-server
   if [[ -f /etc/ssh/sshd_config ]]; then
     mkdir -p /run/sshd
+    ssh-keygen -A >>"$LOG" 2>&1      # missing host keys make 'sshd -t' fail (and would undo the hardening)
     sshd -t >>"$LOG" 2>&1 || warn "sshd_config was ALREADY broken before the script: $(sshd -t 2>&1 | head -1)"
     snap=$(snapshot /etc/ssh/sshd_config /etc/ssh/sshd_config.d); backup_file /etc/ssh/sshd_config /etc/ssh/sshd_config.d
-    for kv in "PermitRootLogin no" "PermitEmptyPasswords no" "Protocol 2" "X11Forwarding no" "MaxAuthTries 3" \
+    for kv in "PermitRootLogin no" "PermitEmptyPasswords no" "PasswordAuthentication yes" "X11Forwarding no" "MaxAuthTries 3" \
               "LoginGraceTime 60" "IgnoreRhosts yes" "HostbasedAuthentication no" "PermitUserEnvironment no" \
               "ClientAliveInterval 300" "ClientAliveCountMax 3" "LogLevel VERBOSE" "UsePAM yes" "StrictModes yes" \
               "AllowAgentForwarding no" "AllowTcpForwarding no" "PubkeyAuthentication yes" "Banner /etc/issue.net"; do
       k=${kv%% *}; v=${kv#* }
       sshd_set /etc/ssh/sshd_config "$k" "$v"
+      # Ubuntu/Debian sshd_config starts with "Include sshd_config.d/*.conf" and the FIRST value wins,
+      # so a planted drop-in would override the main file — fix existing keys there too.
       for d in /etc/ssh/sshd_config.d/*.conf; do [[ -f $d ]] && sshd_set "$d" "$k" "$v" 1; done
     done
     chown root:root /etc/ssh/sshd_config; chmod 600 /etc/ssh/sshd_config
     chmod 600 /etc/ssh/ssh_host_*_key 2>/dev/null; chmod 644 /etc/ssh/ssh_host_*_key.pub 2>/dev/null
     if sshd -t >>"$LOG" 2>&1; then
+      # "Protocol 2" / "UsePrivilegeSeparation yes" are on most checklists but are obsolete in
+      # OpenSSH 9 — add each one only if sshd still accepts the file with it.
+      for kv in "Protocol 2" "UsePrivilegeSeparation yes"; do
+        cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.cptest
+        sshd_set /etc/ssh/sshd_config.cptest "${kv%% *}" "${kv#* }"
+        sshd -t -f /etc/ssh/sshd_config.cptest >>"$LOG" 2>&1 && cat /etc/ssh/sshd_config.cptest >/etc/ssh/sshd_config
+        rm -f /etc/ssh/sshd_config.cptest
+      done
       if systemctl is-enabled ssh.socket >/dev/null 2>&1; then run systemctl restart ssh.socket; run systemctl try-restart ssh.service
       else run systemctl enable ssh; run systemctl restart ssh || run systemctl restart sshd; fi
       sleep 1
@@ -1531,7 +2444,7 @@ if $NEED_FTP; then
   if is_installed vsftpd && [[ -f /etc/vsftpd.conf ]]; then
     F=/etc/vsftpd.conf; snap=$(snapshot "$F"); backup_file "$F"
     for kv in anonymous_enable=NO anon_upload_enable=NO anon_mkdir_write_enable=NO anon_other_write_enable=NO \
-              local_enable=YES chroot_local_user=YES allow_writeable_chroot=YES xferlog_enable=YES \
+              local_enable=YES write_enable=YES chroot_local_user=YES allow_writeable_chroot=YES xferlog_enable=YES \
               hide_ids=YES ls_recurse_enable=NO; do
       set_conf "$F" "${kv%%=*}" "${kv#*=}" "="
     done
@@ -1566,12 +2479,12 @@ fi
 if $NEED_SAMBA; then
   if [[ -f /etc/samba/smb.conf ]]; then
     F=/etc/samba/smb.conf; snap=$(snapshot "$F"); backup_file "$F"
-    ini_set "$F" global "restrict anonymous" 2 " = "
     ini_set "$F" global "server min protocol" SMB2 " = "
-    ini_set "$F" global "usershare allow guests" no " = "
     if ! $SAMBA_GUEST; then
+      ini_set "$F" global "restrict anonymous" 2 " = "
+      ini_set "$F" global "usershare allow guests" no " = "
       ini_set "$F" global "map to guest" never " = "
-      sed -i -E 's/^([[:space:]]*(guest ok|public)[[:space:]]*=[[:space:]]*)yes/\1no/I' "$F"
+      sed -i -E 's/^([[:space:]]*(guest ok|public)[[:space:]]*=[[:space:]]*)(yes|true|1)[[:space:]]*$/\1no/I' "$F"
     fi
     if testparm -s "$F" >/dev/null 2>&1; then
       svc_restart_ok smbd && log "Samba hardened (no anonymous/guest, SMB1 off)" || warn "smbd not running after restart"
@@ -1581,6 +2494,7 @@ if $NEED_SAMBA; then
     if command -v pdbedit >/dev/null; then
       for su in $(pdbedit -L 2>/dev/null | cut -d: -f1); do
         if in_list "$su" "${AUTH_ALL[@]}"; then
+          [[ $su == "$MAIN_USER" && $CHANGE_MAIN_PW != true ]] && continue   # keep YOUR Samba password as-is
           (echo "$PW"; echo "$PW") | smbpasswd -s "$su" >>"$LOG" 2>&1 && info "Samba password updated for $su"
         else smbpasswd -x "$su" >>"$LOG" 2>&1 && log "Removed unauthorized Samba user $su"; fi
       done
@@ -1611,7 +2525,7 @@ if $NEED_WEB; then
     if apache2ctl configtest >>"$LOG" 2>&1 && svc_restart_ok apache2; then
       log "Apache: ServerTokens Prod, ServerSignature Off, TRACE off, directory listing off; PHP expose_php/display_errors off"
     else
-      rm -rf /etc/apache2; restore_snapshot "$snap"; svc_restart_ok apache2; warn "Apache config failed test — rolled back"
+      if [[ -d $snap/etc/apache2 ]]; then rm -rf /etc/apache2; restore_snapshot "$snap"; fi; svc_restart_ok apache2; warn "Apache config failed test — rolled back"
     fi
     rm -rf "$snap"
   fi
@@ -1633,17 +2547,28 @@ fi
 
 # ---- MySQL / MariaDB ----
 if $NEED_MYSQL; then
-  for cnf in /etc/mysql/mysql.conf.d/mysqld.cnf /etc/mysql/mariadb.conf.d/50-server.cnf; do
-    [[ -f $cnf ]] || continue
-    snap=$(snapshot "$cnf"); backup_file "$cnf"
+  # bind-address / bind_address, local-infile / local_infile can sit in any server section of any
+  # option file. Comment them out everywhere (plus skip-grant-tables = no passwords at all), then
+  # set them once in the main server file.
+  cnf=""; for c in /etc/mysql/mysql.conf.d/mysqld.cnf /etc/mysql/mariadb.conf.d/50-server.cnf; do [[ -f $c ]] && { cnf=$c; break; }; done
+  if [[ -n $cnf ]]; then
+    snap=$(snapshot /etc/mysql); backup_file /etc/mysql
+    MYRE='^[[:space:]]*(bind[-_]address|local[-_]infile|skip[-_]grant[-_]tables)([[:space:]]*=.*)?[[:space:]]*$'
+    for f in /etc/mysql/my.cnf /etc/mysql/mysql.cnf /etc/mysql/mariadb.cnf /etc/mysql/conf.d/*.cnf /etc/mysql/mariadb.conf.d/*.cnf /etc/mysql/mysql.conf.d/*.cnf; do
+      [[ -f $f && ! -L $f ]] || continue
+      if grep -qiE "$MYRE" "$f"; then
+        grep -iE '^[[:space:]]*skip[-_]grant[-_]tables' "$f" >/dev/null && warn "skip-grant-tables was set in $f (database had NO password checks) — removed"
+        sed -i -E "s/$MYRE/# & # replaced by CP script/I" "$f"
+      fi
+    done
     $DB_REMOTE || ini_set "$cnf" mysqld bind-address 127.0.0.1 " = "
     ini_set "$cnf" mysqld local-infile 0 " = "
     svcn=mysql; unit_exists mariadb && ! unit_exists mysql && svcn=mariadb
-    if svc_restart_ok "$svcn"; then log "MySQL/MariaDB: local-only bind (unless remote needed), LOCAL INFILE off ($cnf)"
-    else restore_snapshot "$snap"; svc_restart_ok "$svcn"; warn "Database failed to restart — rolled back $cnf"; fi
+    if svc_restart_ok "$svcn"; then log "MariaDB/MySQL: local-only bind (unless remote needed), LOCAL INFILE off, no skip-grant-tables ($cnf + drop-ins)"
+    else [[ -d $snap/etc/mysql ]] && { rm -rf /etc/mysql; restore_snapshot "$snap"; }; svc_restart_ok "$svcn"; warn "Database failed to restart — rolled back /etc/mysql"; fi
     rm -rf "$snap"
-  done
-  review "[!] MySQL: log in with 'sudo mysql' and check for users with no password / '%' host: SELECT user,host,plugin FROM mysql.user;"
+  fi
+  review "[!] MariaDB/MySQL accounts are checked in 'Service backdoors & config audit' below."
 else
   svc_disable mysql mariadb
   for p in $(installed_matching 'mysql-server*' 'mariadb-server*'); do safe_purge "$p"; done
@@ -1712,6 +2637,312 @@ fi
 # ---- Network printer/device discovery (not needed without printing) ----
 $NEED_PRINT || svc_disable avahi-daemon.socket avahi-daemon
 
+# ---- Other servers you answered about up front ----
+for e in "${SERVER_REMOVE[@]}"; do
+  IFS='|' read -r pkg unit desc <<<"$e"
+  svc_disable "$unit"
+  [[ $desc == *"(service only)"* ]] || safe_purge "$pkg"
+done
+for e in "${SERVER_KEEP[@]}"; do IFS='|' read -r pkg unit desc <<<"$e"; review "Kept (README-required): $desc ($pkg) — check its config by hand."; done
+
+# ---- README-critical services must be ENABLED and RUNNING (attackers like to stop/mask them) ----
+section "Critical services: enabled & running"
+ensure_running() { # NAME UNIT... — prefers whichever unit is already enabled
+  local name=$1 u pick=""; shift
+  for u in "$@"; do unit_exists "$u" && systemctl is-enabled --quiet "$u" 2>/dev/null && { pick=$u; break; }; done
+  if [[ -z $pick ]]; then for u in "$@"; do unit_exists "$u" && { pick=$u; break; }; done; fi
+  if [[ -z $pick ]]; then warn "README needs $name, but none of these is installed: $* — install it!"; return 1; fi
+  systemctl unmask "$pick" >>"$LOG" 2>&1
+  systemctl enable "$pick" >>"$LOG" 2>&1      # (static units can't be "enabled" — that's fine)
+  systemctl start "$pick" >>"$LOG" 2>&1
+  if systemctl is-active --quiet "$pick"; then log "Critical service $name ($pick) is enabled and running"
+  else warn "Critical service $name ($pick) would not start — check: systemctl status $pick"; fi
+}
+for g in "${CRIT_GROUPS[@]}"; do read -ra us <<<"${g#*|}"; ensure_running "${g%%|*}" "${us[@]}"; done
+$NEED_SAMBA && unit_exists nmbd && ensure_running "Samba NetBIOS" nmbd
+$NEED_MAIL && unit_exists dovecot && ensure_running "Dovecot" dovecot
+((${#CRIT_GROUPS[@]})) || info "No critical services were listed."
+
+
+#----------------------- SERVICE BACKDOORS & CONFIG AUDIT ---------------------
+section "Service backdoors & config audit (SSH, Samba, databases, web, FTP, mail, NFS)"
+# ---- SSH: things sshd_set deliberately doesn't touch ----
+if $NEED_SSH && [[ -f /etc/ssh/sshd_config ]] && command -v sshd >/dev/null; then
+  mkdir -p /run/sshd
+  SSHF=(/etc/ssh/sshd_config); for f in /etc/ssh/sshd_config.d/*.conf; do [[ -f $f ]] && SSHF+=("$f"); done
+  snap=$(snapshot /etc/ssh/sshd_config /etc/ssh/sshd_config.d); SSHCH=0
+  # Include lines pointing somewhere other than sshd_config.d
+  while IFS= read -r l; do
+    warn "sshd loads extra config from outside sshd_config.d: $l"; review "[!] sshd Include: $l"
+  done < <(grep -HnE '^[[:space:]]*Include[[:space:]]' "${SSHF[@]}" 2>/dev/null | grep -vE 'Include[[:space:]]+(/etc/ssh/)?sshd_config\.d/\*\.conf[[:space:]]*$')
+  # Match blocks that switch dangerous things back on
+  while IFS=$'\t' read -r f n hdr what; do
+    warn "sshd Match block in $f (line $n: $hdr) sets: $what"
+    if ask_yn "   Comment out that whole Match block? (yes unless the README needs it)"; then
+      awk -v s="$n" 'FNR==s{on=1} on && FNR>s && tolower($1)=="match"{on=0} on && $0 !~ /^[[:space:]]*#/ {print "# " $0 "   # disabled by CP script"; next} {print}' "$f" >"$f.cptmp" && cat "$f.cptmp" >"$f"; rm -f "$f.cptmp"
+      ((SSHCH++))
+    fi
+  done < <(awk -v OFS='\t' '
+      FNR==1 { if (m != "" && w != "") print pf, mn, m, w; m = ""; w = "" }
+      { k = tolower($1) }
+      k == "match" { if (m != "" && w != "") print FILENAME, mn, m, w; m = $0; mn = FNR; w = ""; pf = FILENAME; next }
+      m != "" && $0 !~ /^[[:space:]]*#/ && (k == "permitrootlogin" && tolower($2) != "no" || k == "permitemptypasswords" && tolower($2) == "yes" \
+          || k ~ /^(authorizedkeysfile|authorizedkeyscommand|authorizedprincipalsfile|authorizedprincipalscommand|forcecommand)$/ \
+          || (k ~ /^(permittunnel|gatewayports|permituserenvironment|x11forwarding|allowtcpforwarding)$/ && tolower($2) != "no")) { w = w (w == "" ? "" : "; ") $1 " " $2 }
+      END { if (m != "" && w != "") print pf, mn, m, w }' "${SSHF[@]}")
+  # Global key/command redirection
+  akc=$(sshd -T 2>/dev/null | awk '$1=="authorizedkeyscommand"{print $2; exit}')
+  if [[ -n $akc && $akc != none ]]; then
+    warn "sshd runs '$akc' to look up login keys (AuthorizedKeysCommand) — a program can let anyone in"
+    ask_yn "   Turn AuthorizedKeysCommand off?" && { sshd_set /etc/ssh/sshd_config AuthorizedKeysCommand none; for d in "${SSHF[@]:1}"; do sshd_set "$d" AuthorizedKeysCommand none 1; done; ((SSHCH++)); }
+  fi
+  akf=$(sshd -T 2>/dev/null | awk '$1=="authorizedkeysfile"{ $1=""; sub(/^ /,""); print; exit}')
+  if [[ -n $akf && $akf != ".ssh/authorized_keys .ssh/authorized_keys2" && $akf != ".ssh/authorized_keys" ]]; then
+    warn "sshd reads login keys from a non-standard place: AuthorizedKeysFile $akf"
+    ask_yn "   Set it back to .ssh/authorized_keys?" && { sshd_set /etc/ssh/sshd_config AuthorizedKeysFile ".ssh/authorized_keys .ssh/authorized_keys2"; for d in "${SSHF[@]:1}"; do sshd_set "$d" AuthorizedKeysFile ".ssh/authorized_keys .ssh/authorized_keys2" 1; done; ((SSHCH++)); }
+  fi
+  sp=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | sort -u | tr '\n' ' ')
+  [[ -n ${sp// /} && ${sp// /} != 22 ]] && { warn "SSH listens on port(s) $sp(not 22) — make sure the README expects that"; review "SSH port(s): $sp"; }
+  mapfile -t SSH_AU < <(sshd -T 2>/dev/null | awk '$1=="allowusers"{for(i=2;i<=NF;i++) print $i}' | sed 's/@.*//' | sort -u)
+  mapfile -t SSH_DU < <(sshd -T 2>/dev/null | awk '$1=="denyusers"{for(i=2;i<=NF;i++) print $i}' | sed 's/@.*//' | sort -u)
+  if ((${#SSH_AU[@]})); then
+    for u in "${AUTH_ALL[@]}"; do in_list "$u" "${SSH_AU[@]}" || warn "sshd AllowUsers does NOT include authorized user '$u' (they can't SSH in)"; done
+    for u in "${SSH_AU[@]}"; do [[ $u == *[*?]* ]] && continue; in_list "$u" "${AUTH_ALL[@]}" || warn "sshd AllowUsers lets in '$u', who is NOT an authorized user"; done
+  fi
+  for u in "${SSH_DU[@]}"; do in_list "$u" "${AUTH_ALL[@]}" && warn "sshd DenyUsers blocks authorized user '$u'"; done
+  fc=$(sshd -T 2>/dev/null | awk '$1=="forcecommand"{ $1=""; print; exit}')
+  [[ -n ${fc// /} && ${fc// /} != none ]] && warn "sshd ForceCommand is set globally:$fc — check it in /etc/ssh/sshd_config"
+  # Modern crypto + extra limits — each added only if this sshd accepts it
+  for kv in "Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr" \
+            "MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-512,hmac-sha2-256" \
+            "KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,diffie-hellman-group-exchange-sha256" \
+            "PermitTunnel no" "GatewayPorts no" "AllowStreamLocalForwarding no" "Compression no" "MaxSessions 4" "MaxStartups 10:30:60" "DebianBanner no"; do
+    cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.cptest
+    sshd_set /etc/ssh/sshd_config.cptest "${kv%% *}" "${kv#* }"
+    if sshd -t -f /etc/ssh/sshd_config.cptest >>"$LOG" 2>&1; then
+      cat /etc/ssh/sshd_config.cptest >/etc/ssh/sshd_config; for d in "${SSHF[@]:1}"; do sshd_set "$d" "${kv%% *}" "${kv#* }" 1; done; ((SSHCH++))
+    fi
+    rm -f /etc/ssh/sshd_config.cptest
+  done
+  if ((SSHCH)); then
+    if sshd -t >>"$LOG" 2>&1; then
+      run systemctl try-restart ssh.service; run systemctl try-restart sshd.service
+      log "SSH: strong ciphers/MACs/key exchange, no tunnels/gateway ports, risky Match blocks & key redirects handled"
+    else restore_snapshot "$snap"; warn "sshd -t failed after the extra SSH changes — rolled them back"; fi
+  fi
+  rm -rf "$snap"
+fi
+
+# ---- fail2ban: block repeated wrong SSH passwords ----
+if $NEED_SSH && [[ ${APT_OK:-true} == true ]]; then
+  if is_installed fail2ban || ask_yn "Install fail2ban (temporarily bans computers that keep guessing SSH passwords)?"; then
+    is_installed fail2ban || apt_install fail2ban python3-systemd
+    if [[ -d /etc/fail2ban ]]; then
+      mkdir -p /etc/fail2ban/jail.d
+      printf '[sshd]\nenabled = true\nbackend = systemd\nmaxretry = 5\nfindtime = 10m\nbantime = 10m\nignoreip = 127.0.0.1/8 ::1\n' >/etc/fail2ban/jail.d/cp-sshd.local
+      if fail2ban-client -t >>"$LOG" 2>&1 && { systemctl enable fail2ban >>"$LOG" 2>&1; svc_restart_ok fail2ban; }; then
+        log "fail2ban: SSH jail on (5 wrong passwords in 10 min = 10 min ban)"
+      else rm -f /etc/fail2ban/jail.d/cp-sshd.local; svc_restart_ok fail2ban; warn "fail2ban didn't accept the SSH jail — removed it (check: fail2ban-client -t)"; fi
+    fi
+  fi
+fi
+
+# ---- Samba: share options that run commands or act as root ----
+if $NEED_SAMBA && [[ -f /etc/samba/smb.conf ]]; then
+  F=/etc/samba/smb.conf; snap=$(snapshot /etc/samba); backup_file "$F"; SMBCH=0
+  SMB_BAD='^[[:space:]]*((root[[:space:]]+)?(pre|post)[[:space:]]*exec|magic (script|output)|(add|delete|rename) (user|group|machine|user to group) script|message command|panic action|force (user|group)[[:space:]]*=[[:space:]]*root|admin users|wide links[[:space:]]*=[[:space:]]*(yes|true|1)|allow insecure wide links|guest only[[:space:]]*=[[:space:]]*(yes|true|1)|usershare allow guests[[:space:]]*=[[:space:]]*(yes|true|1)|create mask[[:space:]]*=[[:space:]]*0?7?77|directory mask[[:space:]]*=[[:space:]]*0?7?77)'
+  $SAMBA_GUEST && SMB_BAD=${SMB_BAD//|guest only[[:space:]]*=[[:space:]]*(yes|true|1)|usershare allow guests[[:space:]]*=[[:space:]]*(yes|true|1)/}
+  while IFS=: read -r n line; do
+    warn "smb.conf line $n: $line"
+    if ask_yn "   Comment it out? (it runs commands / acts as root / exposes files — yes unless the README needs it)"; then
+      sed -i "${n}s/^/# disabled by CP script: /" "$F"; ((SMBCH++)); fi
+  done < <(grep -inE "$SMB_BAD" "$F")
+  SMB_SET=("server signing|mandatory" "smb encrypt|desired" "ntlm auth|ntlmv2-only")
+  $SAMBA_GUEST || SMB_SET+=("restrict anonymous|2" "map to guest|never" "usershare allow guests|no")
+  for kv in "${SMB_SET[@]}"; do
+    ini_set "$F" global "${kv%%|*}" "${kv#*|}" " = "
+  done
+  if testparm -s "$F" >/dev/null 2>&1; then
+    svc_restart_ok smbd && log "Samba: signing required, encryption preferred, NTLMv2 only, no guest mapping${SMBCH:+, $SMBCH risky line(s) disabled}" || warn "smbd not running after restart"
+  else restore_snapshot "$snap"; warn "smb.conf failed testparm after the audit changes — rolled back"; fi
+  rm -rf "$snap"
+  { echo "--- Samba shares (path / writable / guest) ---"; testparm -s 2>/dev/null | grep -E '^\[|path|writ|read only|guest|valid users' | sed 's/^/   /'; echo; } >>"$REPORT"
+fi
+
+# ---- MariaDB / MySQL accounts ----
+if $NEED_MYSQL && command -v mysql >/dev/null 2>&1; then
+  MQ=(mysql --protocol=socket -uroot -NB)
+  if dbu=$("${MQ[@]}" -e "SELECT user, host, plugin, IF(authentication_string='' AND plugin NOT IN ('unix_socket','auth_socket'),'NO-PASSWORD','') FROM mysql.user" 2>>"$LOG"); then
+    { echo "--- Database accounts (user / host / auth plugin) ---"; sed 's/^/   /' <<<"$dbu"; echo; } >>"$REPORT"
+    while IFS=$'\t' read -r du dh dp dn; do
+      if [[ -z $du ]]; then
+        warn "Database has an ANONYMOUS account (''@'$dh')"
+        ask_yn "   Drop it?" && "${MQ[@]}" -e "DROP USER ''@'$dh'" 2>>"$LOG" && log "Dropped anonymous DB account @$dh"
+      elif [[ $du == root && $dh != localhost && $dh != 127.0.0.1 && $dh != ::1 ]]; then
+        warn "Database root can log in from '$dh' (remote root)"
+        ask_yn "   Drop root@'$dh'?" && "${MQ[@]}" -e "DROP USER 'root'@'$dh'" 2>>"$LOG" && log "Dropped remote DB root@$dh"
+      elif [[ $dn == NO-PASSWORD ]]; then
+        warn "Database account '$du'@'$dh' has NO password — set one: ALTER USER '$du'@'$dh' IDENTIFIED BY '...';"
+      fi
+    done <<<"$dbu"
+    sup=$("${MQ[@]}" -e "SELECT CONCAT(user,'@',host) FROM mysql.user WHERE Super_priv='Y' AND user NOT IN ('root','mysql','mariadb.sys','debian-sys-maint','mysql.session','mysql.sys')" 2>/dev/null | tr '\n' ' ')
+    [[ -n ${sup// /} ]] && warn "Database accounts with SUPER (admin) rights besides root: $sup — check the README"
+    if "${MQ[@]}" -e "SHOW DATABASES" 2>/dev/null | grep -qx test; then
+      ask_yn "The default 'test' database exists (anyone can use it). Drop it?" && "${MQ[@]}" -e "DROP DATABASE test; DELETE FROM mysql.db WHERE Db='test' OR Db='test\\_%'" 2>>"$LOG" && log "Dropped test database"
+    fi
+    "${MQ[@]}" -e "FLUSH PRIVILEGES" 2>>"$LOG"
+  else review "[!] Couldn't log in to the database as root through the socket — check accounts by hand (SELECT user,host,plugin FROM mysql.user;)"; fi
+fi
+
+# ---- PostgreSQL: 'trust' = no password ----
+if $NEED_PGSQL; then
+  for hba in /etc/postgresql/*/main/pg_hba.conf; do
+    [[ -f $hba ]] || continue
+    backup_file "$hba"; pgch=0
+    while IFS=: read -r n line; do
+      warn "pg_hba.conf: '$line' — 'trust' lets anyone connect as that database user with NO password"
+      ask_yn "   Change it to scram-sha-256 (password required)?" && { sed -i -E "${n}s/[[:space:]]trust[[:space:]]*$/ scram-sha-256/" "$hba"; ((pgch++)); }
+    done < <(grep -nE '^[[:space:]]*[^#].*[[:space:]]trust[[:space:]]*$' "$hba")
+    grep -nE '^[[:space:]]*host.*(0\.0\.0\.0/0|::/0|[[:space:]]all[[:space:]]+all[[:space:]]+all)' "$hba" | sed "s|^|   $hba:|" >>"$REPORT"
+    pc=${hba%/pg_hba.conf}/postgresql.conf
+    [[ -f $pc ]] && { backup_file "$pc"; set_conf "$pc" password_encryption scram-sha-256; set_conf "$pc" log_connections on; set_conf "$pc" log_disconnections on; ((pgch++)); }
+    grep -qE "^[[:space:]]*ssl[[:space:]]*=[[:space:]]*'?(on|true)" "$pc" 2>/dev/null || review "[!] PostgreSQL: ssl is not on in $pc"
+    ((pgch)) && { run systemctl reload postgresql || run systemctl restart postgresql; log "PostgreSQL: scram-sha-256 passwords, connection logging ($hba)"; }
+  done
+fi
+
+# ---- Redis / MongoDB (if the README kept them) ----
+if is_installed redis-server && [[ -f /etc/redis/redis.conf ]]; then
+  RC=/etc/redis/redis.conf; backup_file "$RC"
+  set_conf "$RC" protected-mode yes " "
+  b=$(awk 'tolower($1)=="bind"{ $1=""; print; exit}' "$RC")
+  if [[ -z $b || $b == *0.0.0.0* || $b == *'*'* ]]; then
+    warn "Redis listens on every network interface (bind${b:- not set})"
+    ask_yn "   Make it local-only (bind 127.0.0.1 -::1)? (no if other computers must use it)" && set_conf "$RC" bind "127.0.0.1 -::1" " "
+  fi
+  grep -qE '^[[:space:]]*requirepass[[:space:]]+[^[:space:]]' "$RC" || review "[!] Redis has no password (requirepass) — set one if the README allows"
+  svc_restart_ok redis-server && log "Redis: protected-mode on" || warn "redis-server didn't restart — check $RC"
+fi
+for mc in /etc/mongod.conf /etc/mongodb.conf; do
+  [[ -f $mc ]] || continue
+  grep -qE 'authorization:[[:space:]]*enabled' "$mc" || warn "MongoDB ($mc): authorization is NOT enabled (anyone can read/write)"
+  grep -qE 'bindIp:[[:space:]]*(0\.0\.0\.0|::)' "$mc" && warn "MongoDB ($mc) listens on every interface (bindIp 0.0.0.0)"
+done
+
+# ---- Web: Apache modules/headers/TLS, PHP, Nginx, web roots and web shells ----
+if $NEED_WEB; then
+  if command -v apache2ctl >/dev/null && [[ -d /etc/apache2 ]]; then
+    snap=$(snapshot /etc/apache2); APCH=0
+    for m in autoindex status info userdir cgi cgid dav dav_fs dav_lock; do
+      [[ -e /etc/apache2/mods-enabled/$m.load ]] || continue
+      ask_yn "Apache module '$m' is enabled (directory listings / server info / user dirs / CGI / WebDAV). Disable it? (no if the site needs it)" \
+        && a2dismod -f "$m" >>"$LOG" 2>&1 && { log "Apache: disabled mod_$m"; ((APCH++)); }
+    done
+    a2enmod headers >>"$LOG" 2>&1
+    cat >/etc/apache2/conf-available/zz-cp-security.conf <<'APEOF'
+# Added by CyberPatriot hardening script
+<IfModule mod_headers.c>
+  Header always set X-Content-Type-Options "nosniff"
+  Header always set X-Frame-Options "SAMEORIGIN"
+  Header always set Referrer-Policy "strict-origin-when-cross-origin"
+  Header unset X-Powered-By
+</IfModule>
+FileETag None
+<Directory /var/www/>
+  Options -Indexes
+</Directory>
+<IfModule mod_ssl.c>
+  SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1
+  SSLHonorCipherOrder on
+</IfModule>
+APEOF
+    a2enconf zz-cp-security >>"$LOG" 2>&1; ((APCH++))
+    if apache2ctl configtest >>"$LOG" 2>&1; then run systemctl reload apache2; log "Apache: security headers, no ETags/listings, TLS 1.2+ only"
+    else a2disconf zz-cp-security >>"$LOG" 2>&1; [[ -d $snap/etc/apache2 ]] && { rm -rf /etc/apache2; restore_snapshot "$snap"; }
+         run systemctl reload apache2; warn "Apache configtest failed after the audit changes — rolled back"; fi
+    rm -rf "$snap"
+    { echo "--- Apache sites: DocumentRoot / proxy / aliases (look for odd paths or ProxyPass backdoors) ---"
+      grep -HnsE '^[[:space:]]*(DocumentRoot|ProxyPass|ProxyPassReverse|Alias|ScriptAlias|<Directory)' /etc/apache2/sites-enabled/* /etc/apache2/conf-enabled/* | sed 's/^/   /'
+      echo "--- .htaccess files ---"; find /var/www /srv -xdev -name .htaccess 2>/dev/null | head -30 | sed 's/^/   /'; echo; } >>"$REPORT"
+  fi
+  for ini in /etc/php/*/apache2/php.ini /etc/php/*/fpm/php.ini /etc/php/*/cgi/php.ini; do
+    [[ -f $ini ]] || continue
+    backup_file "$ini"
+    set_conf "$ini" session.cookie_httponly 1; set_conf "$ini" session.use_strict_mode 1; set_conf "$ini" session.use_only_cookies 1
+    set_conf "$ini" allow_url_include Off; set_conf "$ini" enable_dl Off
+    grep -qE '^[[:space:]]*disable_functions[[:space:]]*=[[:space:]]*[^[:space:]]' "$ini" || review "[!] PHP ($ini): disable_functions is empty — consider exec,passthru,shell_exec,system,proc_open,popen if the site doesn't need them"
+    grep -qiE '^[[:space:]]*allow_url_fopen[[:space:]]*=[[:space:]]*(on|1)' "$ini" && review "PHP ($ini): allow_url_fopen is On — turn Off unless the web app fetches URLs"
+  done
+  ls /etc/php/*/apache2/php.ini >/dev/null 2>&1 && { run systemctl reload apache2; log "PHP: HttpOnly/strict session cookies, no remote includes, no dl()"; }
+  for u in /etc/php/*/fpm; do [[ -d $u ]] || continue; v=${u#/etc/php/}; v=${v%/fpm}; run systemctl try-restart "php$v-fpm"; done
+  if command -v nginx >/dev/null; then
+    grep -rHnsE '^[[:space:]]*autoindex[[:space:]]+on' /etc/nginx/ | while IFS= read -r l; do warn "Nginx directory listing on: $l"; done
+    grep -rHnsE '^[[:space:]]*ssl_protocols.*(SSLv3|TLSv1[[:space:]]|TLSv1;|TLSv1\.1)' /etc/nginx/ | while IFS= read -r l; do warn "Nginx allows old TLS: $l"; done
+  fi
+  # Web roots: world-writable files, and web shells (each one shown; you pick)
+  WWW=(); for d in /var/www /srv/www /srv/http /usr/share/nginx/html; do [[ -d $d ]] && WWW+=("$d"); done
+  if ((${#WWW[@]})); then
+    n=$(find "${WWW[@]}" -xdev -perm -0002 ! -type l 2>/dev/null | wc -l)
+    ((n)) && ask_yn "$n world-writable file(s)/folder(s) in the web root(s). Remove world-write?" && find "${WWW[@]}" -xdev -perm -0002 ! -type l -exec chmod o-w {} + && log "Removed world-write from $n web-root item(s)"
+    mapfile -t SHELLS < <( { grep -rlsiE --include='*.php*' --include='*.phtml' --include='*.inc' \
+      '(eval|assert|system|shell_exec|passthru|exec|popen|proc_open)[[:space:]]*\([[:space:]]*(base64_decode[[:space:]]*\()?[[:space:]]*\$_(GET|POST|REQUEST|COOKIE|SERVER)|preg_replace[[:space:]]*\(.*/e["'\'']|c99shell|r57shell|b374k|FilesMan|WSO [0-9]|weevely' "${WWW[@]}" 2>/dev/null
+      find "${WWW[@]}" -xdev -type f \( -name '.*.php' -o -path '*/uploads/*.php' -o -path '*/upload/*.php' -o -path '*/images/*.php' \) 2>/dev/null; } | awk '!s[$0]++')
+    quarantine_files "likely WEB SHELLS (PHP that runs commands from the URL, hidden .php files, PHP in upload folders)" "${SHELLS[@]}"
+    { echo "--- phpinfo() pages (leak server details) ---"; grep -rlsE 'phpinfo[[:space:]]*\(' "${WWW[@]}" --include='*.php' | head -20 | sed 's/^/   /'; echo; } >>"$REPORT"
+  fi
+fi
+
+# ---- FTP / mail / NFS / CUPS / BIND ----
+if $NEED_FTP && [[ -f /etc/vsftpd.conf ]]; then
+  backup_file /etc/vsftpd.conf
+  for kv in ssl_sslv2=NO ssl_sslv3=NO ssl_tlsv1=NO; do set_conf /etc/vsftpd.conf "${kv%%=*}" "${kv#*=}" "="; done
+  if svc_restart_ok vsftpd; then log "vsftpd: old SSL/TLS versions off"
+  else for kv in ssl_sslv2 ssl_sslv3 ssl_tlsv1; do sed -i "/^$kv=/d" /etc/vsftpd.conf; done; svc_restart_ok vsftpd; warn "vsftpd refused the TLS options — removed them again"; fi
+fi
+if $NEED_FTP; then
+  [[ -f /etc/ftpusers ]] || printf 'root\n' >/etc/ftpusers
+  for su in root daemon bin sys nobody; do grep -qx "$su" /etc/ftpusers || echo "$su" >>/etc/ftpusers; done
+  info "/etc/ftpusers blocks FTP logins for root and system accounts"
+fi
+if $NEED_MAIL && command -v postconf >/dev/null; then
+  mn=$(postconf -h mynetworks 2>/dev/null)
+  if [[ $mn == *0.0.0.0/0* || $mn == *::/0* ]]; then
+    warn "Postfix is an OPEN RELAY (mynetworks = $mn) — anyone can send spam through it"
+    ask_yn "   Restrict mynetworks to this machine?" && postconf -e 'mynetworks = 127.0.0.0/8 [::ffff:127.0.0.0]/104 [::1]/128' && run systemctl reload postfix && log "Postfix: no longer an open relay"
+  fi
+  postconf -e 'smtpd_relay_restrictions = permit_mynetworks, permit_sasl_authenticated, defer_unauth_destination' 'disable_vrfy_command = yes' 'smtpd_helo_required = yes' 2>>"$LOG" && run systemctl reload postfix
+  { echo "--- Postfix: inet_interfaces / mynetworks / TLS ---"; postconf inet_interfaces mynetworks smtpd_tls_security_level 2>/dev/null | sed 's/^/   /'; echo; } >>"$REPORT"
+fi
+if $NEED_MAIL && [[ -f /etc/dovecot/conf.d/10-auth.conf ]]; then
+  backup_file /etc/dovecot/conf.d/10-auth.conf
+  set_conf /etc/dovecot/conf.d/10-auth.conf disable_plaintext_auth yes
+  svc_restart_ok dovecot && log "Dovecot: no plaintext passwords over unencrypted connections" || warn "dovecot didn't restart — check 10-auth.conf"
+fi
+if $NEED_NFS && [[ -f /etc/exports ]]; then
+  grep -nE '^[[:space:]]*[^#]' /etc/exports | grep -E '[[:space:]]\*|\(\*|insecure|no_all_squash|rw' | while IFS= read -r l; do
+    warn "NFS export to review (open to everyone / insecure / writable): $l"; done
+fi
+if $NEED_PRINT && [[ -f /etc/cups/cupsd.conf ]] && grep -qE '^[[:space:]]*(Port[[:space:]]+631|Listen[[:space:]]+(0\.0\.0\.0|\*|\[::\]):631)' /etc/cups/cupsd.conf; then
+  warn "CUPS (printing) accepts connections from the network"
+  if ask_yn "   Make CUPS local-only (Listen localhost:631)? (no if other computers must print through it)"; then
+    backup_file /etc/cups/cupsd.conf; sed -i -E 's/^[[:space:]]*(Port[[:space:]]+631|Listen[[:space:]]+(0\.0\.0\.0|\*|\[::\]):631)/Listen localhost:631/' /etc/cups/cupsd.conf
+    svc_restart_ok cups && log "CUPS: local-only" || warn "cups didn't restart"
+  fi
+fi
+if $NEED_DNS && [[ -f /etc/bind/named.conf.options ]]; then
+  grep -qE 'recursion[[:space:]]+yes' /etc/bind/named.conf.options && review "[!] BIND: recursion yes — set 'recursion no;' if this is only an authoritative server"
+  grep -qE 'allow-query[[:space:]]*\{[[:space:]]*any' /etc/bind/named.conf.options && review "BIND: allow-query { any; } — fine for public zones, otherwise limit it"
+fi
+# ---- Docker (only if kept): privileged containers / host mounts ----
+if command -v docker >/dev/null 2>&1; then
+  { echo "--- Docker containers & images (a privileged container or one mounting / is a root backdoor) ---"
+    docker ps -a --format '   {{.Names}}  {{.Image}}  {{.Status}}' 2>/dev/null
+    for c in $(docker ps -aq 2>/dev/null); do
+      docker inspect -f '{{.Name}} privileged={{.HostConfig.Privileged}} binds={{.HostConfig.Binds}}' "$c" 2>/dev/null | grep -E 'privileged=true|binds=\[/:' | sed 's/^/   [!] /'
+    done
+    docker images --format '   image: {{.Repository}}:{{.Tag}}' 2>/dev/null; echo; } >>"$REPORT"
+fi
+
 #--------------------------- PROHIBITED SOFTWARE ------------------------------
 section "Prohibited & hacking tools"
 # These are classic CyberPatriot point-scorers. safe_purge refuses anything that
@@ -1727,12 +2958,25 @@ PROHIBITED=(
   nc6 netcat6 sock socket
   metasploit-framework armitage sqlmap beef-xss set
   wireshark wireshark-qt tshark tcpdump ngrep
-  aisleriot gnome-mahjongg gnome-mines gnome-sudoku
+  gnome-games aisleriot gnome-mahjongg gnome-mines gnome-sudoku gnome-chess five-or-more four-in-a-row
+  gnome-2048 gnome-klotski gnome-nibbles gnome-robots gnome-taquin gnome-tetravex hitori iagno
+  lightsoff quadrapassel swell-foop tali
   freeciv freeciv-client-gtk wesnoth wesnoth-core
   hunt dsniff zaproxy burpsuite
   nis talk talkd ytalk finger fingerd rsh-client rsh-server rsh-redone-client rsh-redone-server
   rlogin rusersd rwhod rexec rstat
-  snmpd prelink
+  prelink
+  p0f yersinia macchanger driftnet netdiscover arp-scan sslstrip mitmproxy bettercap responder
+  wapiti skipfish zmap amap thc-ipv6 unicornscan wfuzz ffuf feroxbuster sqlninja
+  steghide stegosuite outguess tor torbrowser-launcher proxychains proxychains4
+  teamviewer anydesk rustdesk
+  pwncat rustscan dnsenum dnsrecon fierce enum4linux smbmap crackmapexec netexec evil-winrm impacket-scripts python3-impacket
+  responder bloodhound sliver ligolo-ng chisel ngrok frpc i2p i2pd anonsurf xmrig
+  rdesktop freerdp2-x11 tigervnc-viewer hexchat irssi weechat pidgin
+  wine wine64 wine32 steam steam-installer lutris dosbox
+  minetest supertux supertuxkart 0ad pingus frozen-bubble kpat ksudoku kmines gnuchess xboard openttd
+  nethack-console bsdgames pacman4console moon-buggy ninvaders greed freedoom chromium-bsu extremetuxracer
+  neverball neverputt armagetronad openarena hedgewars warzone2100 lincity-ng
   deluge deluged transmission-cli transmission-daemon transmission-gtk qbittorrent rtorrent ktorrent amule
   frostwire vuze
 )
@@ -1762,11 +3006,20 @@ if ${README_OK:-false}; then
   done
 fi
 for p in "${PROHIBITED[@]}"; do safe_purge "$p"; done
-# wireshark/tcpdump: if the README names them as allowed, say so manually
-review "[!] If README lists a network tool (nmap/wireshark/tcpdump) as REQUIRED and you did not keep it above, reinstall it."
+for app in "${FLATPAK_REMOVE[@]}"; do
+  flatpak uninstall --system -y --noninteractive "$app" >>"$LOG" 2>&1 && log "Removed Flatpak app $app" || warn "Could not remove Flatpak app $app"
+done
+for sn in "${SNAP_REMOVE[@]}"; do snap remove --purge "$sn" >>"$LOG" 2>&1 && log "Removed snap $sn" || warn "Could not remove snap $sn"; done
+{ echo "--- Per-user Flatpak apps (remove prohibited ones as that user: flatpak uninstall --user APP) ---"
+  if command -v flatpak >/dev/null; then for u in $(human_users); do
+    runuser -u "$u" -- flatpak list --user --app --columns=application 2>/dev/null | sed "s/^/   $u: /"; done; fi
+  echo; } >>"$REPORT"
+review "[!] If README lists a network tool (nmap/wireshark/tcpdump) or a game as REQUIRED and you did not keep it above, reinstall it."
 
-# Netcat traditional symlink
-[[ -L /usr/bin/nc || -e /usr/bin/nc ]] && ! is_installed netcat-openbsd && ! is_installed netcat-traditional && rm -f /usr/bin/nc 2>/dev/null
+# Leftover nc binary that no package owns (after the netcat packages are gone)
+if [[ -L /usr/bin/nc || -e /usr/bin/nc ]] && ! pkg_owned /usr/bin/nc && ! is_installed netcat-openbsd && ! is_installed netcat-traditional; then
+  quarantine /usr/bin/nc && log "Quarantined leftover /usr/bin/nc (no package owns it)"
+fi
 
 # Telnet server (never leave a telnet *server*; client is usually harmless)
 if ! $NEED_TELNET; then
@@ -1775,7 +3028,7 @@ if ! $NEED_TELNET; then
 fi
 # inetd super-servers (unless a service that needs them is active)
 if ! $NEED_TELNET && ! $NEED_FTP; then
-  svc_disable openbsd-inetd xinetd
+  svc_disable openbsd-inetd xinetd inetutils-inetd
   for p in openbsd-inetd xinetd inetutils-inetd rlinetd; do safe_purge "$p"; done
 fi
 # Remote desktop if not required
@@ -1791,15 +3044,20 @@ for p in popularity-contest apport whoopsie; do safe_purge "$p"; done
 # Zeitgeist activity logger
 for p in zeitgeist zeitgeist-core zeitgeist-datahub; do safe_purge "$p"; done
 log "Crash reporters / activity loggers removed or disabled"
+pin_orphans
 
 #--------------------------- STARTUP PERSISTENCE ------------------------------
 section "Startup items, cron & services audit"
+build_pkgfiles
 # rc.local
 if [[ -f /etc/rc.local ]] && grep -qvE '^[[:space:]]*(#|exit 0|$)' /etc/rc.local; then
-  backup_file /etc/rc.local
-  { echo "--- /etc/rc.local had commands (saved to backup, then neutralized) ---"; grep -vE '^[[:space:]]*(#|$)' /etc/rc.local; echo; } >>"$REPORT"
-  printf '#!/bin/sh -e\nexit 0\n' >/etc/rc.local; chmod 755 /etc/rc.local
-  warn "/etc/rc.local contained startup commands — review them in REVIEW-ME.txt (neutralized)"
+  { echo "--- /etc/rc.local commands (run as root at every boot) ---"; grep -vE '^[[:space:]]*(#|$)' /etc/rc.local | sed 's/^/   /'; echo; } >>"$REPORT"
+  warn "/etc/rc.local runs these commands as root at every boot:"
+  grep -vE '^[[:space:]]*(#|$)' /etc/rc.local | sed 's/^/        /'
+  if ask_yn "   Neutralize /etc/rc.local? (yes unless the README needs these commands)"; then
+    backup_file /etc/rc.local; cp -a /etc/rc.local "$QUAR/etc_rc.local" 2>/dev/null
+    printf '#!/bin/sh -e\nexit 0\n' >/etc/rc.local; chmod 755 /etc/rc.local; log "Neutralized /etc/rc.local (copy in $QUAR)"
+  fi
 fi
 # crontabs — never blindly wiped: shown for review, obvious reverse shells flagged
 { echo "--- Scheduled tasks (cron/at). Look for curl|wget|bash -i|nc|/dev/tcp|base64 ---"
@@ -1812,14 +3070,125 @@ fi
     [[ -n $c ]] && echo "  crontab ($u):" && sed 's/^/     /' <<<"$c"
   done
   echo; } >>"$REPORT"
-for d in /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /var/spool/cron/crontabs; do
-  [[ -d $d ]] || continue
-  grep -rslE '/dev/tcp/|bash -i|nc -e|ncat -e|mkfifo .*(nc|sh)|base64 -d[[:space:]]*\|[[:space:]]*(ba)?sh' "$d" 2>/dev/null | while read -r f; do
-    is_protected "$f" && continue
-    backup_file "$f"; mv "$f" "$QUAR/$(echo "$f" | tr / _)" 2>/dev/null \
-      && warn "Quarantined cron file with reverse-shell pattern: $f (copy in $QUAR)"
+
+# Prints why a command looks malicious (line 1) plus "FILE:<path>" for each unpackaged
+# file it runs. No output = looks fine. Used for cron, systemd and autostart entries.
+cron_job_problem() { # COMMAND [extra-reason]
+  local cmd=$1 why=${2:-} p files=()
+  grep -qEi -- "$SUSP" <<<"$cmd" && why+="${why:+; }reverse-shell/downloader pattern"
+  grep -qEi -- '(python[0-9.]*|perl|ruby|php|node|bash|sh)[[:space:]]+[^-/[:space:]][^[:space:]]*\.(py|pl|rb|php|js|sh)([[:space:]]|$)' <<<"$cmd" \
+    && why+="${why:+; }runs a script by relative path"
+  while IFS= read -r p; do
+    [[ -f $p ]] || continue
+    pkg_owned "$p" && continue
+    is_protected "$p" && continue
+    why+="${why:+; }runs $p (no package installed it)"; files+=("$p")
+  done < <(grep -oE '/[A-Za-z0-9._+@/-]+' <<<"$cmd" | sort -u)
+  [[ -z $why ]] && return 0
+  printf '%s\n' "$why"; ((${#files[@]})) && printf 'FILE:%s\n' "${files[@]}"
+  return 0
+}
+# stop + quarantine the files a bad job runs (like: pkill -f kneelB4zod.py; rm kneelB4zod.py)
+disable_job_files() { local f; for f in "$@"; do kill_running "$f"; quarantine "$f" && log "Stopped & quarantined $f"; done; }
+
+section "Cron jobs (e.g. '* * * * * root python3 /usr/share/zod/kneelB4zod.py')"
+CRON_HITS=0
+for cf in /etc/crontab /etc/cron.d/*; do
+  [[ -f $cf ]] || continue
+  is_protected "$cf" && continue
+  note=""; [[ $cf != /etc/crontab ]] && ! pkg_owned "$cf" && note="cron file not installed by any package"
+  mapfile -t CL <"$cf"
+  for ln in "${CL[@]}"; do
+    t=${ln#"${ln%%[![:space:]]*}"}
+    [[ -z $t || $t == \#* || $t =~ ^[A-Za-z_][A-Za-z0-9_]*[[:space:]]*= ]] && continue
+    read -r f1 f2 f3 f4 f5 f6 rest <<<"$t"
+    if [[ $f1 == @* ]]; then cmd="$f3 $f4 $f5 $f6 $rest"; else cmd=$rest; fi
+    out=$(cron_job_problem "$cmd" "$note"); [[ -z $out ]] && continue
+    why=$(head -1 <<<"$out"); mapfile -t jf < <(sed -n 's/^FILE://p' <<<"$out")
+    ((CRON_HITS++))
+    echo "${Y}   $cf:${N} $t"; echo "      why: $why"
+    review "[!] Suspicious cron job in $cf ($why): $t"
+    if ask_yn "   Disable this cron job${jf:+ and stop/quarantine ${jf[*]}}?"; then
+      backup_file "$cf"; comment_line "$cf" "$ln" "disabled by CP script"
+      disable_job_files "${jf[@]}"; log "Disabled cron job in $cf: $t"
+    fi
   done
 done
+# Per-user crontabs (crontab -u USER -l)
+for ct in /var/spool/cron/crontabs/*; do
+  [[ -f $ct ]] || continue
+  cu=$(basename "$ct")
+  if ! id "$cu" &>/dev/null; then quarantine "$ct" && warn "Quarantined crontab of non-existent user '$cu'"; continue; fi
+  tmpct=$(mktemp); crontab -l -u "$cu" >"$tmpct" 2>/dev/null; changed=0
+  mapfile -t CL <"$tmpct"
+  for ln in "${CL[@]}"; do
+    t=${ln#"${ln%%[![:space:]]*}"}
+    [[ -z $t || $t == \#* || $t =~ ^[A-Za-z_][A-Za-z0-9_]*[[:space:]]*= ]] && continue
+    read -r f1 f2 f3 f4 f5 rest <<<"$t"
+    if [[ $f1 == @* ]]; then cmd="$f2 $f3 $f4 $f5 $rest"; else cmd=$rest; fi
+    out=$(cron_job_problem "$cmd"); [[ -z $out ]] && continue
+    why=$(head -1 <<<"$out"); mapfile -t jf < <(sed -n 's/^FILE://p' <<<"$out")
+    ((CRON_HITS++))
+    echo "${Y}   crontab of $cu:${N} $t"; echo "      why: $why"
+    review "[!] Suspicious job in $cu's crontab ($why): $t"
+    if ask_yn "   Disable this cron job${jf:+ and stop/quarantine ${jf[*]}}?"; then
+      comment_line "$tmpct" "$ln" "disabled by CP script"; changed=1; disable_job_files "${jf[@]}"
+    fi
+  done
+  if ((changed)); then
+    cp -a "$ct" "$BACKUP/crontab.$cu" 2>/dev/null
+    crontab -u "$cu" "$tmpct" >>"$LOG" 2>&1 && log "Updated $cu's crontab (bad jobs commented out)"
+  fi
+  rm -f "$tmpct"
+done
+((CRON_HITS)) || info "No suspicious cron jobs found."
+# Scripts dropped into the cron.daily/hourly/... folders
+CRONDIR_FILES=()
+for d in /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /etc/cron.yearly; do
+  for f in "$d"/*; do
+    [[ -f $f ]] || continue; is_protected "$f" && continue
+    # unpackaged script, or a package's script that now contains a reverse shell (modified!)
+    if ! pkg_owned "$f" || grep -qEi -- "$REVSH" "$f" 2>/dev/null; then CRONDIR_FILES+=("$f"); fi
+  done
+done
+quarantine_files "scripts in /etc/cron.hourly|daily|weekly|monthly that no package installed (or that contain a reverse shell)" "${CRONDIR_FILES[@]}"
+{ echo "--- at jobs (atq) ---"; atq 2>/dev/null | sed 's/^/   /'
+  echo "--- /etc/anacrontab ---"; grep -vE '^[[:space:]]*(#|$)' /etc/anacrontab 2>/dev/null | sed 's/^/   /'; echo; } >>"$REPORT"
+
+section "/etc/init.d boot scripts"
+# Every normal init script comes from a package — anything else is suspect.
+INITD_HITS=0
+for f in /etc/init.d/*; do
+  [[ -f $f ]] || continue
+  case $(basename "$f") in README|skeleton|.depend.*) continue ;; esac
+  pkg_owned "$f" && continue; is_protected "$f" && continue
+  ((INITD_HITS++)); n=$(basename "$f")
+  warn "Init script not installed by any package: $f"
+  grep -vE '^[[:space:]]*(#|$)' "$f" | head -8 | sed 's/^/        /'
+  if ask_yn "   Disable & quarantine $f ? (no if the README needs it)"; then
+    systemctl disable --now "$n" >>"$LOG" 2>&1; run update-rc.d -f "$n" remove
+    quarantine "$f" && log "Quarantined init script $f"
+  fi
+done
+((INITD_HITS)) || info "No unpackaged scripts in /etc/init.d."
+
+section "Desktop autostart entries"
+AUTO_HITS=0
+for f in /etc/xdg/autostart/*.desktop /home/*/.config/autostart/*.desktop /root/.config/autostart/*.desktop; do
+  [[ -f $f ]] || continue
+  pkg_owned "$f" && continue; is_protected "$f" && continue
+  ex=$(grep -m1 -E '^[[:space:]]*Exec=' "$f" | cut -d= -f2-)
+  note=""; [[ $f == /etc/* ]] && note="system autostart entry not installed by any package"
+  out=$(cron_job_problem "$ex" "$note"); [[ -z $out ]] && continue
+  why=$(head -1 <<<"$out"); mapfile -t jf < <(sed -n 's/^FILE://p' <<<"$out")
+  ((AUTO_HITS++))
+  warn "Suspicious autostart entry $f ($why)"; echo "        Exec=$ex"
+  review "[!] Autostart entry $f: Exec=$ex ($why)"
+  if ask_yn "   Quarantine this autostart entry${jf:+ and stop/quarantine ${jf[*]}}?"; then
+    disable_job_files "${jf[@]}"; quarantine "$f" && log "Quarantined autostart entry $f"
+  fi
+done
+((AUTO_HITS)) || info "No suspicious autostart entries."
 run systemctl daemon-reload
 # cron/at access
 ( cd /etc || exit; rm -f cron.deny at.deny; printf 'root\n' >cron.allow; printf 'root\n' >at.allow; chown root:root cron.allow at.allow; chmod 600 cron.allow at.allow )
@@ -1829,7 +3198,6 @@ for f in /etc/crontab /etc/cron.allow /etc/at.allow; do [[ -e $f ]] && { chown r
 for d in /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /etc/cron.yearly; do
   [[ -d $d ]] && { chown root:root "$d"; chmod 700 "$d"; }
 done
-[[ -d /var/spool/cron ]] && chmod 700 /var/spool/cron /var/spool/cron/* 2>/dev/null
 [[ -d /var/spool/cron/crontabs ]] && { chown root:crontab /var/spool/cron/crontabs 2>/dev/null; chmod 1730 /var/spool/cron/crontabs 2>/dev/null; }
 [[ -d /etc/cron.d ]] && find /etc/cron.d -type f -exec chmod 600 {} \; 2>/dev/null
 log "cron file/directory ownership & permissions hardened (root-owned, not world-accessible)"
@@ -1837,14 +3205,19 @@ log "cron file/directory ownership & permissions hardened (root-owned, not world
 { echo "--- Enabled services (disable anything you don't recognize) ---"; systemctl list-unit-files --type=service --state=enabled --no-legend 2>/dev/null | awk '{print "   " $1}'; echo
   echo "--- Listening sockets (match each to an authorized service) ---"; (ss -tulpnH 2>/dev/null || netstat -tulpn 2>/dev/null) | sed 's/^/   /'; echo; } >>"$REPORT"
 
-#------------------------------- MEDIA FILES ----------------------------------
 #--------------------- SSH KEYS & BACKDOOR PERSISTENCE ------------------------
 section "SSH keys & persistence backdoors"
 # Attackers' #1 Linux persistence trick is dropping their public key into a
 # user's authorized_keys. Every planted key is usually a scored vulnerability.
-SUSP='/dev/tcp/|/dev/udp/|bash -i|sh -i|nc [^|]*-e|ncat [^|]*-e|mkfifo|base64[[:space:]]+-d|python[0-9]?[[:space:]]+-c|perl[[:space:]]+-e|socat|/tmp/|curl[^|]*\||wget[^|]*\|'
 
-mapfile -t AKFILES < <(find /home /root /etc/ssh -xdev \( -name authorized_keys -o -name authorized_keys2 \) -type f 2>/dev/null)
+# Every home folder in /etc/passwd (system accounts too, e.g. /var/www/.ssh) plus wherever sshd's
+# AuthorizedKeysFile points (an attacker can move it to /etc/ssh/keys/%u or /tmp/.k)
+load_akf_patterns
+mapfile -t AKFILES < <( { find /home /root /etc/ssh -xdev \( -name authorized_keys -o -name authorized_keys2 \) -type f 2>/dev/null
+  while IFS=: read -r n _ uid _ _ h _; do
+    [[ -n $h ]] || continue
+    while IFS= read -r kf; do [[ -f $kf ]] && printf '%s\n' "$kf"; done < <(user_keyfiles "$n" "$h" "$uid")
+  done < <(grep -vE '^[+-]' /etc/passwd); } | awk '!s[$0]++')
 if ((${#AKFILES[@]})); then
   review "--- SSH authorized_keys found (each line = someone who can log in with NO password) ---"
   for akf in "${AKFILES[@]}"; do
@@ -1879,9 +3252,11 @@ if [[ -s /etc/ld.so.preload ]]; then
   review "[!] /etc/ld.so.preload is NOT empty (rootkit hook?): $(tr '\n' ' ' </etc/ld.so.preload)"
   if grep -qvE '^[[:space:]]*(#|$)' /etc/ld.so.preload; then
     warn "/etc/ld.so.preload contains entries (often a rootkit). Saved a backup; review it in REVIEW-ME.txt."
-    if grep -qE '/tmp/|/dev/shm/|/var/tmp/|/home/' /etc/ld.so.preload; then
+    sed 's/^/        /' /etc/ld.so.preload
+    grep -qE '/tmp/|/dev/shm/|/var/tmp/|/home/' /etc/ld.so.preload && echo "        ^ points into a writable folder — almost certainly a rootkit"
+    if ask_yn "   Empty /etc/ld.so.preload? (yes unless the README needs it — normally it doesn't exist)"; then
       cp -a /etc/ld.so.preload "$QUAR/ld.so.preload"; : >/etc/ld.so.preload
-      warn "Entries pointed at writable dirs (near-certain rootkit) — cleared it (copy in $QUAR)."
+      log "Emptied /etc/ld.so.preload (copy in $QUAR)"
     fi
   fi
 fi
@@ -1891,23 +3266,40 @@ section "systemd units & timers"
 { echo "--- Enabled systemd TIMERS (modern persistence — verify each) ---"
   systemctl list-timers --all --no-legend 2>/dev/null | sed 's/^/   /'
   echo "--- Unit files under /etc/systemd/system (admin-added — scrutinize) ---"
-  find /etc/systemd/system -maxdepth 2 -name '*.service' -o -name '*.timer' 2>/dev/null | sed 's/^/   /'
+  find /etc/systemd/system -maxdepth 2 \( -name '*.service' -o -name '*.timer' \) 2>/dev/null | sed 's/^/   /'
   echo; } >>"$REPORT"
+declare -A UNITC=() SEENDIR=()
 for base in /etc/systemd/system /run/systemd/system /lib/systemd/system /usr/lib/systemd/system; do
   [[ -d $base ]] || continue
-  grep -rslEi "ExecStart=.*($SUSP)" "$base" 2>/dev/null | while read -r unit; do
-    is_protected "$unit" && continue
-    uname=$(basename "$unit")
-    warn "systemd unit looks like a reverse shell / downloader: $unit"
-    review "[!] Suspicious systemd unit: $unit"
-    review "      $(grep -iE 'ExecStart=' "$unit" | head -1)"
-    if ask_yn "   Disable & quarantine suspicious unit $uname?"; then
-      systemctl disable --now "$uname" >>"$LOG" 2>&1
-      backup_file "$unit"; mv "$unit" "$QUAR/$(echo "$unit" | tr / _)" 2>/dev/null
-      systemctl daemon-reload; log "Quarantined malicious systemd unit $uname"
-    fi
-  done
+  rb=$(readlink -f "$base"); [[ -n ${SEENDIR[$rb]:-} ]] && continue; SEENDIR[$rb]=1   # /lib == /usr/lib on Debian 12
+  while IFS= read -r unit; do
+    ru=$(readlink -f "$unit")
+    if pkg_owned "$ru"; then   # package units may mention /tmp etc. — only flag a real reverse shell
+      grep -qEi -- "^[[:space:]]*Exec[A-Za-z]*=.*($REVSH)" "$ru" && UNITC[$ru]="a PACKAGE unit that now runs a reverse shell (modified!)"
+    else UNITC[$ru]="runs a reverse-shell/downloader command"; fi
+  done < <(grep -rslEi "^[[:space:]]*Exec[A-Za-z]*=.*($SUSP)" "$rb" 2>/dev/null)
 done
+for unit in /etc/systemd/system/*.{service,timer,socket,path} /lib/systemd/system/*.{service,timer} \
+            /home/*/.config/systemd/user/*.{service,timer} /root/.config/systemd/user/*.{service,timer}; do
+  [[ -f $unit && ! -L $unit ]] || continue
+  ru=$(readlink -f "$unit"); pkg_owned "$ru" && continue
+  [[ -n ${UNITC[$ru]:-} ]] || UNITC[$ru]="unit file not installed by any package"
+done
+for unit in "${!UNITC[@]}"; do
+  is_protected "$unit" && continue
+  uname=$(basename "$unit")
+  ex=$(grep -hE '^[[:space:]]*(Exec[A-Za-z]*|OnCalendar|OnBootSec|OnUnitActiveSec|Unit)=' "$unit" 2>/dev/null | head -4)
+  out=$(cron_job_problem "$ex"); jf=(); mapfile -t jf < <(sed -n 's/^FILE://p' <<<"$out")
+  warn "systemd unit $unit: ${UNITC[$unit]}"
+  sed 's/^/        /' <<<"$ex"
+  review "[!] Suspicious systemd unit: $unit (${UNITC[$unit]})"; review "$(sed 's/^/      /' <<<"$ex")"
+  if ask_yn "   Disable & quarantine $uname${jf:+ and stop/quarantine ${jf[*]}}? (no if the README needs it)"; then
+    case $unit in /home/*|/root/*) ;; *) systemctl disable --now "$uname" >>"$LOG" 2>&1 ;; esac
+    disable_job_files "${jf[@]}"
+    quarantine "$unit" && log "Quarantined systemd unit $unit"
+  fi
+done
+run systemctl daemon-reload
 
 # Shell / profile persistence
 section "Login-script persistence"
@@ -1919,73 +3311,296 @@ for h in /root /home/*; do
   done
 done
 HITS=0
-{ echo "--- Login/shell scripts containing suspicious commands (reverse shells, downloaders) ---"
-  for f in "${RC_FILES[@]}"; do
-    m=$(grep -nEi "$SUSP" "$f" 2>/dev/null)
-    [[ -n $m ]] && { echo "   $f:"; sed 's/^/        /' <<<"$m"; }
+for f in "${RC_FILES[@]}"; do
+  is_protected "$f" && continue
+  pkg_owned "$(readlink -f "$f")" && ! pkg_file_modified "$f" && continue   # e.g. Ubuntu's 50-motd-news uses wget legitimately
+  mapfile -t hl < <(grep -nEi -- "$SUSP|^[[:space:]]*alias[[:space:]]+(sudo|su|passwd|ls|cd|cat|apt|apt-get|ufw|systemctl|ps|ss|netstat)=" "$f" 2>/dev/null)
+  for h in "${hl[@]}"; do
+    n=${h%%:*}; l=${h#*:}
+    [[ $l =~ ^[[:space:]]*# ]] && continue
+    # "alias ls='ls --color=auto'" is Debian's default — an alias that just runs itself is fine
+    if ! grep -qEi -- "$SUSP" <<<"$l" && [[ $l =~ alias[[:space:]]+([A-Za-z-]+)=[\'\"]?([^[:space:]\'\"]*) ]] \
+       && [[ ${BASH_REMATCH[2]} == "${BASH_REMATCH[1]}" ]]; then continue; fi
+    ((HITS++))
+    warn "Suspicious line in startup file $f (line $n): $l"
+    if ask_yn "   Comment out that line?"; then
+      backup_file "$f"; sed -i "${n}s/^/# disabled by CP script: /" "$f"; log "Commented out line $n of $f"
+    fi
+  done
+done
+((HITS==0)) && info "No reverse-shell/downloader lines or command-hijacking aliases in login scripts."
+
+# PATH sanity: a PATH containing '.' or an empty entry runs programs from the current folder.
+# (The files are only READ — running them could execute a planted backdoor as root.)
+PATHRE="PATH=[\"']?(\\.|:)|::|:\\.(:|[\"']|[[:space:]]|\$)|:[\"']?([[:space:]]|\$)"
+while IFS= read -r hit; do review "[!] PATH contains '.' or an empty entry (fix it): $hit"; done < <(
+  grep -HnE '^[^#]*PATH=' /etc/environment /etc/profile /etc/bash.bashrc /etc/profile.d/* /root/.bashrc /root/.profile /root/.bash_profile 2>/dev/null \
+  | grep -E -- "$PATHRE")
+
+#---------------------- BACKDOOR PROCESSES & PORTS ----------------------------
+section "Backdoor processes & listening ports"
+echo "   Each hit is shown with the reason. Only say yes to things you recognize as malicious"
+echo "   (a script from a weird folder, netcat, something listening on an odd port)."
+# Like 'ss -tulnp' + 'pkill -f': finds programs/scripts no package installed that are
+# running (or listening on a port), shows them, and asks before killing anything.
+declare -A LISTEN=()
+while IFS= read -r l; do
+  la=$(awk '{print $1 " " $5}' <<<"$l")
+  for pid in $(grep -oE 'pid=[0-9]+' <<<"$l" | cut -d= -f2 | sort -u); do LISTEN[$pid]+="$la, "; done
+done < <(ss -tulpnH 2>/dev/null)
+{ echo "--- Listening ports and the program behind each (forensics often asks about these) ---"
+  for pid in "${!LISTEN[@]}"; do
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null); tag=""
+    [[ -n $exe ]] && ! pkg_owned "${exe% (deleted)}" && tag="   <-- NOT from any package"
+    printf '   pid %-7s %-40s %s%s\n' "$pid" "${exe:-?}" "${LISTEN[$pid]%, }" "$tag"
   done; echo; } >>"$REPORT"
-for f in "${RC_FILES[@]}"; do grep -qEi "$SUSP" "$f" 2>/dev/null && { warn "Suspicious line in startup file: $f (see REVIEW-ME.txt)"; ((HITS++)); }; done
-((HITS==0)) && info "No obvious reverse-shell/downloader lines in login scripts."
+INTERP_RE='^(python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node|nodejs|lua[0-9.]*|bash|sh|dash|zsh|ksh|busybox)$'
+NETCAT_RE='^(nc|nc\.traditional|nc\.openbsd|netcat|ncat|socat|cryptcat|sbd)$'
+NFLAG=0
+for d in /proc/[0-9]*; do
+  pid=${d#/proc/}
+  [[ -n ${SAFE_PID[$pid]:-} ]] && continue
+  ppid=$(awk '/^PPid:/{print $2}' "$d/status" 2>/dev/null)
+  [[ $ppid == "$$" ]] && continue                            # this script's own helpers
+  exe=$(readlink "$d/exe" 2>/dev/null) || continue          # kernel threads have no exe
+  argv=(); mapfile -d '' -t argv 2>/dev/null <"$d/cmdline" || continue
+  ((${#argv[@]})) || continue
+  cmd="${argv[*]}"
+  is_protected "$exe $cmd" && continue
+  [[ $exe == /snap/* ]] && continue
+  real=${exe% (deleted)}; base=$(basename "$real"); why=""; files=(); skip=0
+  if [[ $exe == *" (deleted)" ]]; then
+    # a package upgrade replaces a running program's file — that's normal, not malware
+    if ! { [[ -f $real ]] && pkg_owned "$real"; }; then why="its program was deleted from disk while running (malware trick)"; fi
+  elif [[ -f $real ]] && ! pkg_owned "$real"; then why="program not installed by any package"; files+=("$real"); fi
+  if [[ $base =~ $NETCAT_RE ]]; then why+="${why:+; }netcat/socat (backdoor tool)"
+  elif [[ $base =~ $INTERP_RE ]]; then
+    for a in "${argv[@]:1}"; do
+      [[ -z $a || $a == -* ]] && continue
+      [[ $a == /* ]] || a=$(readlink -f -- "$d/cwd/$a" 2>/dev/null)
+      [[ -n $a && -f $a ]] || continue
+      if [[ $a == "$SELF" ]] || is_protected "$a"; then skip=1; break; fi
+      pkg_owned "$a" && continue
+      why+="${why:+; }runs script $a (no package installed it)"; files+=("$a")
+    done
+    ((skip)) && continue
+    [[ -z $why && -n ${LISTEN[$pid]:-} ]] && why="shell/interpreter listening on the network"
+  fi
+  [[ -z $why ]] && continue
+  [[ -n ${LISTEN[$pid]:-} ]] && why+="; LISTENING on ${LISTEN[$pid]%, }"
+  ((NFLAG++))
+  puser=$(stat -c %U "$d" 2>/dev/null)
+  unit=$(sed -n 's#^0::/system\.slice/\(.*\.service\)$#\1#p' "$d/cgroup" 2>/dev/null)
+  echo "${Y}   PID $pid ($puser): ${cmd:0:160}${N}"; echo "      why: $why"; [[ -n $unit ]] && echo "      started by: $unit"
+  review "[!] Suspicious process PID $pid user=$puser: $cmd  ($why)${unit:+  service=$unit}"
+  if ask_yn "   Kill it${files:+, quarantine ${files[*]}}${unit:+, and disable $unit}? (NO unless you're sure — the wrong kill can log you out)"; then
+    [[ -n $unit ]] && systemctl disable --now "$unit" >>"$LOG" 2>&1
+    kill -9 "$pid" 2>/dev/null
+    disable_job_files "${files[@]}"
+    log "Killed suspicious process $pid: ${cmd:0:120}"
+  fi
+done
+((NFLAG)) || info "No suspicious processes or listening backdoors found."
 
-# root PATH sanity
-if grep -qE '(^|:)(\.|)(:|$)' <<<"${PATH}"; then review "[!] root's PATH contains '.' or an empty element — fix in /root/.bashrc /etc/profile"; fi
-
-section "Media & unauthorized files"
-if ask_yn "Scan for media files (mp3, mp4, etc.) in user home folders? (list first; you choose per file whether to delete)"; then
-  mapfile -t MEDIA < <(find /home /root -type f \
-    \( -iname '*.mp3' -o -iname '*.mp4' -o -iname '*.m4a' -o -iname '*.aac' -o -iname '*.flac' -o -iname '*.ogg' \
-       -o -iname '*.wav' -o -iname '*.wma' -o -iname '*.mov' -o -iname '*.avi' -o -iname '*.mkv' -o -iname '*.flv' \
-       -o -iname '*.wmv' -o -iname '*.mpg' -o -iname '*.mpeg' -o -iname '*.webm' -o -iname '*.m4v' -o -iname '*.3gp' \
-       -o -iname '*.gif' -o -iname '*.bmp' \) 2>/dev/null)
-  if ((${#MEDIA[@]})); then
-    printf '%s\n' "${MEDIA[@]}" >"$LOGDIR/media-files.txt"
-    echo "Found ${#MEDIA[@]} media files (full list: $LOGDIR/media-files.txt)."
-    review "--- Media files found (delete the ones the README prohibits) ---"
-    printf '   %s\n' "${MEDIA[@]}" >>"$REPORT"; review ""
-    if ask_yn "Move ALL ${#MEDIA[@]} media files to quarantine ($QUAR)? (recoverable, not deleted)"; then
-      for f in "${MEDIA[@]}"; do is_protected "$f" && continue; mkdir -p "$QUAR/media$(dirname "$f")"; mv "$f" "$QUAR/media$f" 2>/dev/null; done
-      log "Moved media files to $QUAR/media (restore any you need)"
-    else info "Media files left in place — listed in REVIEW-ME.txt"; fi
-  else info "No media files found."; fi
+#------------------------ MEDIA, ARCHIVES & TOOLS -----------------------------
+section "Media, archives & unauthorized files (whole disk)"
+# Searches EVERYWHERE (not just /home) and skips files a package installed, so system
+# sounds/icons are never offered — only planted or downloaded files show up.
+SCAN_ROOTS=(/ /home /root /opt /srv /var /tmp /usr)
+PRUNE=(-path /proc -o -path /sys -o -path /dev -o -path /run -o -path /snap -o -path /var/lib/flatpak
+       -o -path /var/lib/docker -o -path /var/cache -o -path /var/log -o -path /var/lib/dpkg -o -path /var/lib/apt
+       -o -path /usr/lib -o -path /usr/src -o -path /root/cp-backups -o -path "$QUAR" -o -path "$OUT"
+       -o -path '*/.cache' -o -path '*/.mozilla' -o -path '*/.local/share/flatpak' -o -name node_modules
+       -o -name site-packages -o -name dist-packages)
+# Files of a README-required website / Samba share are its content, not "prohibited media"
+$NEED_WEB && PRUNE+=(-o -path /var/www -o -path /srv/www -o -path /srv/http)
+if $NEED_SAMBA && command -v testparm >/dev/null; then
+  while IFS= read -r sp; do [[ -d $sp && $sp != / && $sp != /home ]] && PRUNE+=(-o -path "$sp"); done \
+    < <(testparm -s 2>/dev/null | awk -F' = ' '/^[[:space:]]*path = /{print $2}')
 fi
+fs_find() { find "${SCAN_ROOTS[@]}" -xdev \( "${PRUNE[@]}" \) -prune -o "$@" -print 2>/dev/null | sort -u; }
+build_pkgfiles
 
-# Files with no owner (deleted-user leftovers) and world-writable files
-# Archives & scripts in user areas (hiding spots for tools/backdoors, e.g. a pyrdp .zip).
-{ echo "--- Archives in home/tmp/opt (verify contents; attackers hide tools here) ---"
-  find /home /root /tmp /var/tmp /opt -xdev -type f \
-    \( -iname '*.zip' -o -iname '*.tar' -o -iname '*.tar.gz' -o -iname '*.tgz' -o -iname '*.gz' \
-       -o -iname '*.7z' -o -iname '*.rar' -o -iname '*.bz2' -o -iname '*.xz' \) 2>/dev/null | head -80 | sed 's/^/   /'
-  echo "--- Loose scripts in odd locations (.py/.sh/.pl outside normal dirs — verify each) ---"
-  find /home /root /tmp /var/tmp /opt /usr/share /usr/local -xdev -type f \
-    \( -iname '*.py' -o -iname '*.sh' -o -iname '*.pl' -o -iname '*.rb' \) 2>/dev/null \
-    | grep -vE '^/usr/share/(doc|locale|man|help|icons|applications|python3)' | head -80 | sed 's/^/   /'
+MEDIA_EXT='mp3|mp4|m4a|m4b|aac|flac|ogg|oga|opus|wav|wma|aiff?|mid|midi|mov|avi|mkv|flv|wmv|mpe?g|webm|m4v|3gp|vob|gif|bmp'
+mapfile -t MEDIA < <(fs_find -type f -regextype posix-extended -iregex ".*\.(${MEDIA_EXT})" | not_pkg_owned)
+quarantine_files "media files (audio/video) that no package installed" "${MEDIA[@]}"
+
+mapfile -t PICS < <(find /home /root -xdev \( -path '*/.cache' -o -path '*/.mozilla' -o -path '*/.config' -o -path '*/.local/share' \
+    -o -path '*/.icons' -o -path '*/.themes' -o -path '*/.thumbnails' -o -path "$OUT" \) -prune -o \
+    -type f -regextype posix-extended -iregex '.*\.(jpe?g|png|tiff?|heic|webp)' -print 2>/dev/null)
+quarantine_files "picture files in home folders (only quarantine ones the README prohibits — pick [e]ach or [n]one if unsure)" "${PICS[@]}"
+
+ARCH_RE='.*\.(zip|rar|7z|tar|tgz|tbz2?|txz|tar\.(gz|bz2|xz|zst)|deb|whl|jar|apk|exe|msi)'
+mapfile -t ARCH < <(fs_find -type f -regextype posix-extended -iregex "$ARCH_RE" | not_pkg_owned)
+quarantine_files "archives / installers that no package installed (tools hide in these, e.g. /usr/games/pyrdp-master.zip)" "${ARCH[@]}"
+
+mapfile -t SYSSCRIPTS < <(find /usr/share /usr/local /usr/games /opt /var /tmp /dev/shm -xdev \
+    \( -path /var/lib -o -path /var/cache -o -path /var/log -o -path /var/www -o -path /var/backups -o -path /var/mail \
+       -o -name dist-packages -o -name site-packages -o -name node_modules -o -path "$QUAR" \) -prune -o \
+    -type f -regextype posix-extended -iregex '.*\.(py|pl|rb|sh|elf)' -print 2>/dev/null | sort -u | not_pkg_owned \
+    | grep -vEi -- "$CP_PROTECT_RE" | grep -vxF -- "$SELF")
+quarantine_files "scripts in system folders that no package installed (e.g. /usr/share/zod/kneelB4zod.py)" "${SYSSCRIPTS[@]}"
+
+mapfile -t UNPKG < <(find /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin /usr/games /usr/local/games /opt -xdev -maxdepth 3 \
+    -type f -perm /111 2>/dev/null | sort -u | not_pkg_owned | grep -vEi -- "$CP_PROTECT_RE")
+quarantine_files "programs that no package installed (hacking tools copied in by hand, renamed netcat, ...)" "${UNPKG[@]}"
+
+{ echo "--- Scripts in home folders (your own scripts are normal; look for hacking tools / backdoors) ---"
+  find /home /root -xdev \( -path '*/.cache' -o -path '*/.local/lib' -o -path "$OUT" \) -prune -o -type f \
+    -regextype posix-extended -iregex '.*\.(py|pl|rb|sh)' -print 2>/dev/null | grep -vxF -- "$SELF" | head -80 | sed 's/^/   /'
+  echo "--- pip-installed Python packages (hacking libraries sometimes hide here) ---"
+  ls -1 /usr/local/lib/python3*/dist-packages 2>/dev/null | sed 's/^/   /'
   echo; } >>"$REPORT"
 
+# Files with no owner (deleted-user leftovers) and world-writable files
 { echo "--- Files owned by no user/group (orphaned — often from deleted attackers) ---"
   find / -xdev \( -nouser -o -nogroup \) -not -path '/proc/*' 2>/dev/null | head -60 | sed 's/^/   /'
   echo "--- World-writable files (chmod o-w the ones that shouldn't be) ---"
   find / -xdev -type f -perm -0002 -not -path '/proc/*' -not -path '/sys/*' 2>/dev/null | head -60 | sed 's/^/   /'
   echo "--- World-writable directories WITHOUT sticky bit (should have it: chmod +t) ---"
   find / -xdev -type d -perm -0002 ! -perm -1000 -not -path '/proc/*' -not -path '/sys/*' 2>/dev/null | head -40 | sed 's/^/   /'
-  echo "--- Unexpected SUID/SGID binaries (compare to a clean system) ---"
+  echo "--- All SUID/SGID binaries (compare to a clean system) ---"
   find / -xdev -type f \( -perm -4000 -o -perm -2000 \) -not -path '/proc/*' 2>/dev/null | sed 's/^/   /'
   echo; } >>"$REPORT"
 
-#--------------------------- CORE FILE PERMISSIONS ----------------------------
+#----------------------- MORE PERSISTENCE SPOTS -------------------------------
+section "More persistence spots (APT hooks, systemd drop-ins, udev, ld.so, Python, skel, at jobs)"
+build_pkgfiles
+persist_check() { # FILE WHY — show it, ask to quarantine
+  local f=$1 why=$2
+  is_protected "$f" && return 0
+  warn "$why: $f"; grep -vE '^[[:space:]]*(#|$)' "$f" 2>/dev/null | head -6 | sed 's/^/        /'
+  review "[!] $why: $f"
+  if ask_yn "   Quarantine $f?"; then quarantine "$f" && log "Quarantined $f"; fi
+  return 0
+}
+# APT/dpkg hooks run as root on EVERY apt/dpkg command
+for f in /etc/apt/apt.conf /etc/apt/apt.conf.d/*; do
+  [[ -f $f ]] || continue
+  grep -qiE '(Pre|Post)-Invoke|Pre-Install-Pkgs|Post-Invoke-Success' "$f" || continue
+  if ! pkg_owned "$f" || grep -qEi -- "$REVSH" "$f" || pkg_file_modified "$f"; then
+    persist_check "$f" "APT hook (runs commands as root on every apt run) that no package installed / was modified"
+  fi
+done
+# systemd drop-ins (an override.conf can replace a real service's ExecStart), generators, user units, linger
+for f in /etc/systemd/system/*.d/*.conf /run/systemd/system/*.d/*.conf /usr/lib/systemd/system/*.d/*.conf /lib/systemd/system/*.d/*.conf \
+         /etc/systemd/user/*.d/*.conf; do
+  [[ -f $f && ! -L $f && $f != */snap[.-]* ]] || continue
+  pkg_owned "$f" && continue
+  grep -qiE '^[[:space:]]*(Exec[A-Za-z]*|Environment(File)?|User)[[:space:]]*=' "$f" || continue
+  persist_check "$f" "systemd drop-in override (changes what a service runs / as whom) not from a package"
+done
+for d in /etc/systemd/system-generators /usr/local/lib/systemd/system-generators /lib/systemd/system-generators /usr/lib/systemd/system-generators \
+         /etc/systemd/user-generators /usr/local/lib/systemd/user-generators /usr/lib/systemd/user-generators; do
+  for f in "$d"/*; do [[ -f $f ]] && ! pkg_owned "$(readlink -f "$f")" && persist_check "$f" "systemd generator (runs as root at every boot) not from a package"; done
+done
+for f in /etc/systemd/user/*.service /etc/systemd/user/*.timer /usr/lib/systemd/user/*.service /home/*/.config/systemd/user/*.service \
+         /home/*/.config/systemd/user/*.timer /root/.config/systemd/user/*.service /root/.config/systemd/user/*.timer; do
+  [[ -f $f && ! -L $f && ${f##*/} != snap.* ]] || continue
+  pkg_owned "$f" && continue
+  persist_check "$f" "per-user systemd service/timer (runs at login — or always, with linger)"
+done
+for l in /var/lib/systemd/linger/*; do
+  [[ -e $l ]] || continue
+  warn "User ${l##*/} has 'linger' on — their own services keep running even when they're logged out"
+  ask_yn "   Turn linger off for ${l##*/}?" && loginctl disable-linger "${l##*/}" 2>>"$LOG" && log "Disabled linger for ${l##*/}"
+done
+run systemctl daemon-reload
+# udev rules that RUN a program that no package installed
+for f in /etc/udev/rules.d/*.rules /lib/udev/rules.d/*.rules /usr/lib/udev/rules.d/*.rules; do
+  [[ -f $f ]] || continue
+  pkg_owned "$f" && continue
+  bad=""
+  while IFS= read -r p; do
+    p=${p%% *}; [[ $p == /* ]] || continue
+    pkg_owned "$(readlink -f "$p")" || bad+="$p "
+  done < <(grep -oE '(RUN|PROGRAM)\+?=[[:space:]]*"[^"]*"' "$f" | sed -E 's/^[^"]*"//; s/"$//')
+  grep -qE '(RUN|PROGRAM)\+?=[[:space:]]*"[^/"]*(sh|bash|python|perl|nc) ' "$f" && bad+="(runs a shell/interpreter) "
+  [[ -n $bad ]] && persist_check "$f" "udev rule that runs $bad(fires at boot / when a device appears)"
+done
+# Library search path: an extra /etc/ld.so.conf.d dir lets a fake libc load into every program
+LDCH=0
+for f in /etc/ld.so.conf /etc/ld.so.conf.d/*; do
+  [[ -f $f ]] || continue
+  odd=$(grep -vE '^[[:space:]]*(#|$|include[[:space:]])' "$f" | grep -vE '^[[:space:]]*/(usr/)?(local/)?lib(32|64|x32)?(/[A-Za-z0-9_.+-]+)*[[:space:]]*$' | tr '\n' ' ')
+  if [[ -n ${odd// /} ]] || ! { pkg_owned "$f" || pkg_owned "$(readlink -f "$f")" || [[ $f == /etc/ld.so.conf ]]; }; then
+    [[ -z ${odd// /} ]] && continue        # unpackaged but only normal lib dirs (e.g. alternatives) — fine
+    persist_check "$f" "library search path into an odd folder ($odd) — library hijacking"; ((LDCH++))
+  fi
+done
+((LDCH)) && run ldconfig
+# Python startup hooks: run inside EVERY python program (root's included)
+while IFS= read -r f; do
+  pkg_owned "$f" && continue
+  if [[ $f == *.pth ]]; then
+    grep -qE '^[[:space:]]*import[[:space:]]' "$f" || continue                 # only "import" lines run code
+    [[ ${f##*/} == distutils-precedence.pth ]] && grep -q "SETUPTOOLS_USE_DISTUTILS" "$f" && continue   # normal setuptools file
+  fi
+  persist_check "$f" "Python startup hook (runs inside every Python program)"
+done < <(find /usr/lib/python3* /usr/local/lib/python3* /etc/python3* -maxdepth 3 \( -name '*.pth' -o -name 'sitecustomize.py' -o -name 'usercustomize.py' \) -type f 2>/dev/null
+         find /home /root -maxdepth 7 -path '*/.local/lib/python*' \( -name '*.pth' -o -name 'usercustomize.py' -o -name 'sitecustomize.py' \) -type f 2>/dev/null)
+# /etc/skel is copied into every NEW user's home
+for f in /etc/skel/.[!.]* /etc/skel/*; do
+  [[ -f $f ]] || continue
+  if ! pkg_owned "$f"; then persist_check "$f" "file in /etc/skel not from a package (copied into every new user's home)"
+  elif grep -qEi -- "$SUSP" "$f"; then
+    warn "/etc/skel file $f contains a suspicious line (copied into every new user):"; grep -nEi -- "$SUSP" "$f" | sed 's/^/        /'
+    if ask_yn "   Comment out those lines?"; then backup_file "$f"; sed -i -E "/$(printf '%s' "$SUSP" | sed 's|/|\\/|g')/I s/^/# disabled by CP script: /" "$f"; log "Cleaned $f"; fi
+  fi
+done
+# at jobs and incron (run commands later / when a file changes)
+if command -v atq >/dev/null 2>&1; then
+  while read -r job _; do
+    [[ $job =~ ^[0-9]+$ ]] || continue
+    warn "Scheduled 'at' job #$job runs:"; at -c "$job" 2>/dev/null | grep -vE '^[A-Za-z_]+=|^export |^cd |^umask |^#|^$' | tail -5 | sed 's/^/        /'
+    ask_yn "   Delete at job #$job?" && atrm "$job" && log "Deleted at job $job"
+  done < <(atq 2>/dev/null)
+fi
+for f in /etc/incron.d/* /var/spool/incron/*; do [[ -f $f ]] && persist_check "$f" "incron job (runs a command whenever a file changes)"; done
+# Login access rules and TCP wrappers
+{ echo "--- /etc/security/access.conf, /etc/hosts.allow, /etc/hosts.deny (active lines) ---"
+  grep -HvsE '^[[:space:]]*(#|$)' /etc/security/access.conf /etc/hosts.allow /etc/hosts.deny | sed 's/^/   /'; echo; } >>"$REPORT"
+grep -qsE '^[[:space:]]*[^#].*(spawn|twist)' /etc/hosts.allow /etc/hosts.deny && warn "hosts.allow/hosts.deny has a spawn/twist command (runs a program on every connection) — see REVIEW-ME.txt"
+# User-installed packages outside apt (hacking tools hide here)
+{ echo "--- Software installed outside apt (pip / npm / gem / cargo / go) ---"
+  for d in /usr/local/lib/python3*/dist-packages /home/*/.local/lib/python3*/site-packages /root/.local/lib/python3*/site-packages; do
+    [[ -d $d ]] && ls -1 "$d" 2>/dev/null | grep -viE '\.(dist|egg)-info$|^__pycache__$' | sed "s|^|   pip ($d): |"; done
+  command -v npm >/dev/null && npm ls -g --depth=0 2>/dev/null | sed 's/^/   npm: /'
+  command -v gem >/dev/null && gem list --no-versions 2>/dev/null | sed 's/^/   gem: /' | head -40
+  ls -1 /home/*/.cargo/bin /root/.cargo/bin /home/*/go/bin /root/go/bin 2>/dev/null | sed 's/^/   cargo\/go: /'
+  echo; } >>"$REPORT"
+
 #------------------------------- APPARMOR -------------------------------------
 section "AppArmor (mandatory access control)"
 if [[ ${APT_OK:-true} == true ]]; then apt_install apparmor apparmor-utils apparmor-profiles apparmor-profiles-extra; fi
-if command -v aa-status >/dev/null 2>&1; then
+if command -v aa-enforce >/dev/null 2>&1; then
   run systemctl enable --now apparmor
-  enf=0
+  # Don't force a too-strict profile onto a service the README needs, and don't
+  # re-enable profiles the distro deliberately ships disabled.
+  AA_SKIP='^$|libreoffice|thunderbird|firefox|chromium|evince|totem|pidgin|irssi|linphone|transmission'   # desktop apps
+  $NEED_SSH   && AA_SKIP+='|sshd'
+  $NEED_FTP   && AA_SKIP+='|ftpd'
+  $NEED_SAMBA && AA_SKIP+='|smbd|nmbd|samba|winbind'
+  $NEED_WEB   && AA_SKIP+='|apache|httpd|nginx|php|lighttpd'
+  $NEED_MYSQL && AA_SKIP+='|mysql|mariadb'
+  $NEED_PGSQL && AA_SKIP+='|postgres'
+  $NEED_DNS   && AA_SKIP+='|named|bind'
+  $NEED_MAIL  && AA_SKIP+='|dovecot|postfix|exim|sendmail'
+  $NEED_PRINT && AA_SKIP+='|cups'
+  $NEED_NFS   && AA_SKIP+='|nfs|rpc|mountd'
+  enf=0; AA_SKIPPED=()
   for prof in /etc/apparmor.d/*; do
     [[ -f $prof ]] || continue
-    case "$(basename "$prof")" in disable|local|abstractions|tunables|force-complain) continue ;; esac
+    b=$(basename "$prof")
+    case "$b" in README|*.dpkg-*|*.disabled-by-cp) continue ;; esac
+    [[ -e /etc/apparmor.d/disable/$b ]] && continue
+    if grep -qEi -- "$AA_SKIP" <<<"$b"; then AA_SKIPPED+=("$b"); continue; fi
     aa-enforce "$prof" >>"$LOG" 2>&1 && ((enf++))
   done
   log "AppArmor enabled; set $enf profile(s) to enforce mode"
+  ((${#AA_SKIPPED[@]})) && info "Left as-is (their service is required): ${AA_SKIPPED[*]}"
   { echo "--- AppArmor status ---"; aa-status 2>/dev/null | head -20 | sed 's/^/   /'; echo; } >>"$REPORT"
-else warn "AppArmor tools unavailable (offline?) — enable manually: sudo systemctl enable --now apparmor"; fi
+else warn "AppArmor tools unavailable (offline?) — enable manually: sudo apt install apparmor-utils && sudo systemctl enable --now apparmor"; fi
 
 #---------------------- CIS-STYLE CONFIG HARDENING ----------------------------
 section "Extra config hardening (CIS-style)"
@@ -2002,6 +3617,7 @@ for u in "${AUTH_ALL[@]}"; do id "$u" &>/dev/null && is_human "$u" && chage --in
 log "Inactive-account lock set to 30 days"
 
 # Blacklist uncommon/unused filesystem & protocol modules (attack surface)
+mkdir -p /etc/modprobe.d
 cat >/etc/modprobe.d/cp-hardening.conf <<'EOF'
 install cramfs /bin/true
 install freevxfs /bin/true
@@ -2020,14 +3636,8 @@ if ask_yn "Also disable USB storage (blocks USB flash drives — safe in a conte
   log "USB storage module disabled"
 fi
 
-# Authorized-use login banner (sometimes scored; harmless otherwise)
-BANNER='Authorized access only. All activity may be monitored and reported.'
-printf '%s\n' "$BANNER" >/etc/issue
-printf '%s\n' "$BANNER" >/etc/issue.net
-chmod 644 /etc/issue /etc/issue.net
-# Strip distro version disclosure from the dynamic MOTD header
+# Strip distro version disclosure from the dynamic MOTD header (banner itself is set earlier)
 [[ -f /etc/update-motd.d/10-help-text ]] && chmod -x /etc/update-motd.d/10-help-text 2>/dev/null
-log "Legal login banner set in /etc/issue and /etc/issue.net"
 
 # Stricter default umask for interactive shells too (not just login.defs)
 echo 'umask 027' >/etc/profile.d/99-cp-umask.sh; chmod 644 /etc/profile.d/99-cp-umask.sh
@@ -2069,12 +3679,54 @@ log "Permissions set on passwd/shadow/group/sudoers/grub/crontab and home direct
 grep -qE '^[[:space:]]*UMASK' /etc/login.defs && sed -i -E 's/^[[:space:]]*UMASK.*/UMASK\t\t027/' /etc/login.defs || set_conf /etc/login.defs UMASK 027 $'\t'
 grep -qxF 'session optional pam_umask.so' /etc/pam.d/common-session || echo 'session optional pam_umask.so' >>/etc/pam.d/common-session
 
+section "GNOME desktop settings (screen lock, automatic updates, autorun)"
+if command -v dconf >/dev/null 2>&1; then
+  mkdir -p /etc/dconf/profile /etc/dconf/db/local.d/locks
+  DP=/etc/dconf/profile/user
+  if [[ ! -f $DP ]]; then printf 'user-db:user\nsystem-db:local\n' >"$DP"
+  elif ! grep -qx 'system-db:local' "$DP"; then backup_file "$DP"; echo 'system-db:local' >>"$DP"; fi
+  cat >/etc/dconf/db/local.d/00-cp-hardening <<'EOF'
+[org/gnome/desktop/screensaver]
+lock-enabled=true
+lock-delay=uint32 0
+idle-activation-enabled=true
+
+[org/gnome/desktop/session]
+idle-delay=uint32 900
+
+[org/gnome/desktop/media-handling]
+automount-open=false
+autorun-never=true
+
+[org/cinnamon/desktop/screensaver]
+lock-enabled=true
+
+[org/cinnamon/desktop/session]
+idle-delay=uint32 900
+
+[org/gnome/software]
+allow-updates=true
+download-updates=true
+download-updates-notify=true
+EOF
+  cat >/etc/dconf/db/local.d/locks/00-cp-hardening <<'EOF'
+/org/gnome/desktop/screensaver/lock-enabled
+/org/gnome/desktop/screensaver/lock-delay
+/org/gnome/desktop/session/idle-delay
+/org/gnome/desktop/media-handling/autorun-never
+/org/gnome/software/download-updates
+EOF
+  if dconf update >>"$LOG" 2>&1; then log "GNOME: screen locks after 15 min idle, autorun off, GNOME Software automatic updates on (locked)"
+  else warn "'dconf update' failed — GNOME desktop defaults not applied"; fi
+else info "dconf not installed (not a GNOME desktop?) — skipping GNOME settings."; fi
+
 #------------------------------ AUDITING TOOLS --------------------------------
 #---------------------- ADDITIONAL HARDENING (point-earners) ------------------
 section "SUID backdoors, weak hashes, rhosts, world-writable"
 
 # 1) SUID/SGID on a shell, interpreter or core tool = instant-root backdoor.
-#    These must NEVER be setuid on a normal box, so strip the bit (recoverable).
+#    Symlinks/alternatives are resolved, so e.g. /usr/bin/awk -> mawk is checked too,
+#    and each real file is only handled once (merged /usr: /bin -> /usr/bin).
 NEVER_SUID=(
   /bin/bash /usr/bin/bash /bin/sh /bin/dash /usr/bin/dash /bin/zsh /usr/bin/zsh /usr/bin/ksh
   /usr/bin/vi /usr/bin/vim /usr/bin/vim.basic /usr/bin/vim.tiny /bin/nano /usr/bin/nano /usr/bin/emacs
@@ -2087,22 +3739,27 @@ NEVER_SUID=(
   /usr/bin/wget /usr/bin/curl /usr/bin/base64 /usr/bin/gdb /usr/bin/make /usr/bin/git
   /usr/bin/bzip2 /usr/bin/gzip /usr/bin/zip /usr/bin/xterm /usr/bin/lua5.1 /usr/bin/lua5.2 /usr/bin/lua5.3 /usr/bin/lua5.4
 )
+declare -A SEEN_SUID=()
 stripped=0
-for pat in "${NEVER_SUID[@]}"; do
-  for f in $pat; do
-    [[ -f $f && ! -L $f ]] || continue
-    m=$(stat -c '%A' "$f" 2>/dev/null)
-    if [[ $m == ???s* || $m == ??????s* ]]; then
-      review "[!] SUID/SGID removed from $f (was $(stat -c '%a' "$f"))"
-      chmod u-s,g-s "$f" 2>/dev/null && { warn "Removed SUID/SGID from $f (setuid shell/tool = root backdoor)"; ((stripped++)); }
-    fi
-  done
+for f in "${NEVER_SUID[@]}"; do
+  [[ -e $f ]] || continue
+  rf=$(readlink -f -- "$f") || continue
+  [[ -f $rf && -z ${SEEN_SUID[$rf]:-} ]] || continue
+  SEEN_SUID[$rf]=1
+  m=$(stat -c '%A' "$rf" 2>/dev/null)
+  if [[ $m == ???s* || $m == ??????s* ]]; then
+    review "[!] SUID/SGID removed from $rf (was $(stat -c '%a' "$rf"))"
+    chmod u-s,g-s "$rf" 2>/dev/null && { warn "Removed SUID/SGID from $rf (setuid shell/tool = root backdoor)"; ((stripped++)); }
+  fi
 done
 ((stripped)) && log "Stripped SUID/SGID from $stripped shell/interpreter/tool binary(ies)" || info "No backdoor SUID shells/tools found."
+mapfile -t BADSUID < <(find / /home /tmp /var /opt /usr -xdev -type f \( -perm -4000 -o -perm -2000 \) 2>/dev/null | sort -u \
+    | not_pkg_owned | grep -vEi -- "$CP_PROTECT_RE")
+quarantine_files "SUID/SGID programs that no package installed (a copied root shell is a classic backdoor)" "${BADSUID[@]}"
 
-# Surface any OTHER unexpected SUID/SGID binaries vs. a normal-system baseline.
-BASELINE='/usr/bin/(sudo|su|passwd|chsh|chfn|gpasswd|newgrp|mount|umount|fusermount3?|pkexec|at|crontab|ssh-agent|expiry|wall|write)$|/usr/lib/.*(dbus|polkit|openssh|eject|xorg|snapd|utempter).*|/bin/(su|mount|umount|ping|fusermount)$|/usr/sbin/(pppd|mount.nfs)$'
-{ echo "--- Unexpected SUID/SGID binaries (compare to a clean image; investigate anything odd) ---"
+# Surface any OTHER unexpected SUID/SGID binaries vs. a normal Ubuntu/Mint baseline.
+BASELINE='^/usr/bin/(sudo|su|passwd|chsh|chfn|chage|gpasswd|newgrp|mount|umount|fusermount3?|pkexec|at|crontab|ssh-agent|expiry|wall|write|bsd-write|dotlockfile|ntfs-3g|vmware-user-suid-wrapper|Xorg)$|^/usr/sbin/(unix_chkpwd|pppd|mount\.nfs|mount\.cifs|exim4|postdrop|postqueue)$|^/usr/lib(exec)?/.*(dbus|polkit|openssh|eject|xorg|Xorg|utempter|camel-lock-helper|chrome-sandbox|chromium|spice|vmware|virtualbox|snapd|lxd|cinnamon).*|^/snap/|^/usr/bin/(mount\.ecryptfs_private|traceroute6\.iputils|arping|mtr-packet|ping)$|^/bin/(su|mount|umount|ping|fusermount)$'
+{ echo "--- Unexpected SUID/SGID binaries (not in the normal Ubuntu/Mint set — investigate) ---"
   find / -xdev -type f \( -perm -4000 -o -perm -2000 \) -not -path '/proc/*' 2>/dev/null | grep -vE "$BASELINE" | sed 's/^/   /'
   echo; } >>"$REPORT"
 
@@ -2117,9 +3774,9 @@ while IFS=: read -r name hash _; do
   esac
   if is_human "$name"; then
     if [[ $name == "$MAIN_USER" ]]; then
-      warn "YOUR account ($name) uses a weak $wk password hash — run 'passwd' to rehash it as SHA-512."
+      warn "YOUR account ($name) uses a weak $wk password hash — run 'passwd' to rehash it."
     else
-      echo "$name:$PW" | chpasswd && log "Rehashed weak $wk password for $name (SHA-512)"
+      echo "$name:$PW" | chpasswd && log "Rehashed weak $wk password for $name"
     fi
   else
     passwd -l "$name" >>"$LOG" 2>&1 && log "Locked system account $name (had a weak $wk hash)"
@@ -2154,11 +3811,12 @@ if ((${#WWF[@]})); then
   fi
 fi
 
-# 5) Lock down /root and verify home ownership
+# 5) Lock down /root
 chmod 700 /root 2>/dev/null; chown root:root /root 2>/dev/null
 log "/root restricted to root (700)"
 
 #----------------------------- BROWSER POLICY ---------------------------------
+json_ok() { command -v python3 >/dev/null || return 0; python3 -c 'import json,sys;json.load(sys.stdin)' 2>/dev/null; }
 section "Firefox security policy"
 # Enterprise policy: telemetry off, tracking protection on, no password saving, auto-update on.
 if is_installed firefox || is_installed firefox-esr || [[ -d /etc/firefox || -d /usr/lib/firefox ]] || (command -v snap >/dev/null && snap list firefox >/dev/null 2>&1); then
@@ -2176,7 +3834,17 @@ if is_installed firefox || is_installed firefox-esr || [[ -d /etc/firefox || -d 
     "SanitizeOnShutdown": { "Cache": true },
     "AppAutoUpdate": true,
     "ExtensionUpdate": true,
-    "SearchSuggestEnabled": false
+    "SearchSuggestEnabled": false,
+    "PopupBlocking": { "Default": true, "Locked": true },
+    "Preferences": {
+      "browser.safebrowsing.malware.enabled": { "Value": true, "Status": "locked" },
+      "browser.safebrowsing.phishing.enabled": { "Value": true, "Status": "locked" },
+      "browser.safebrowsing.downloads.enabled": { "Value": true, "Status": "locked" },
+      "browser.safebrowsing.downloads.remote.block_potentially_unwanted": { "Value": true, "Status": "locked" },
+      "browser.safebrowsing.downloads.remote.block_uncommon": { "Value": true, "Status": "locked" },
+      "dom.disable_open_during_load": { "Value": true, "Status": "locked" },
+      "xpinstall.whitelist.required": { "Value": true, "Status": "locked" }
+    }
   }
 }
 JSON
@@ -2223,44 +3891,102 @@ JSON
   review "Note: browser policy applies to the .deb/Mint Chromium; a Snap Chromium may need the same settings set in-app (Settings > Privacy/Security)."
 else info "Chromium/Chrome not installed — skipping."; fi
 
-#------------------------------- AUDIT RULES ----------------------------------
-# Only if auditd is present; watch the files attackers tamper with.
-if [[ -d /etc/audit/rules.d ]]; then
-  cat >/etc/audit/rules.d/cp-hardening.rules <<'AUD'
--w /etc/passwd -p wa -k identity
--w /etc/shadow -p wa -k identity
--w /etc/group -p wa -k identity
--w /etc/gshadow -p wa -k identity
--w /etc/sudoers -p wa -k scope
--w /etc/sudoers.d/ -p wa -k scope
--w /etc/ssh/sshd_config -p wa -k sshd
--w /var/log/auth.log -p wa -k authlog
--w /etc/pam.d/ -p wa -k pam
--w /etc/crontab -p wa -k cron
--w /etc/cron.d/ -p wa -k cron
-AUD
-  command -v augenrules >/dev/null && augenrules --load >>"$LOG" 2>&1
-  run systemctl restart auditd
-  log "auditd watch rules installed for passwd/shadow/sudoers/sshd/pam/cron"
+# Per-profile prefs too (the in-browser Settings > Privacy & Security toggles). Insecure
+# user_pref lines an attacker planted are removed from prefs.js AND user.js.
+FF_PREFS=(
+  "browser.safebrowsing.malware.enabled true" "browser.safebrowsing.phishing.enabled true"
+  "browser.safebrowsing.downloads.enabled true"
+  "browser.safebrowsing.downloads.remote.block_potentially_unwanted true"
+  "browser.safebrowsing.downloads.remote.block_uncommon true"
+  "dom.disable_open_during_load true" "xpinstall.whitelist.required true"
+  "signon.rememberSignons false" "privacy.donottrackheader.enabled true" "privacy.trackingprotection.enabled true"
+  "datareporting.healthreport.uploadEnabled false" "toolkit.telemetry.enabled false"
+)
+nprof=0
+for pj in /home/*/.mozilla/firefox/*/prefs.js /home/*/snap/firefox/common/.mozilla/firefox/*/prefs.js /root/.mozilla/firefox/*/prefs.js; do
+  [[ -f $pj ]] || continue
+  pd=$(dirname "$pj"); owner=$(stat -c %U "$pd"); ujs="$pd/user.js"
+  pgrep -u "$owner" -x 'firefox-esr|firefox' >/dev/null 2>&1 \
+    && warn "Firefox is open for $owner — close it (it rewrites prefs.js on exit); user.js still applies at next start."
+  backup_file "$pj" "$ujs"; touch "$ujs"
+  for kv in "${FF_PREFS[@]}"; do
+    k=${kv% *}; v=${kv##* }; kre=${k//./\\.}
+    sed -i -E "/user_pref\(\"${kre}\",/d" "$pj" "$ujs"
+    printf 'user_pref("%s", %s);\n' "$k" "$v" | tee -a "$pj" >>"$ujs"
+  done
+  chown "$owner": "$pj" "$ujs" 2>/dev/null; ((nprof++))
+done
+((nprof)) && log "Firefox: safe browsing, pop-up blocking, add-on install warnings, no saved passwords set in $nprof profile(s)"
+
+CHROME_PY='
+import json, sys
+p = sys.argv[1]
+with open(p) as fh: d = json.load(fh)
+def put(path, val):
+    cur = d
+    for k in path[:-1]:
+        if not isinstance(cur.get(k), dict): cur[k] = {}
+        cur = cur[k]
+    cur[path[-1]] = val
+put(["safebrowsing", "enabled"], True)                  # block dangerous sites/downloads
+put(["safebrowsing", "enhanced"], True)                 # "Enhanced protection"
+put(["profile", "default_content_setting_values", "popups"], 2)   # block pop-ups
+put(["profile", "password_manager_enabled"], False)
+put(["credentials_enable_service"], False)
+put(["autofill", "profile_enabled"], False)
+put(["autofill", "credit_card_enabled"], False)
+with open(p + ".cptmp", "w") as fh: json.dump(d, fh)
+'
+if command -v python3 >/dev/null; then
+  for pf in /home/*/.config/chromium/*/Preferences /home/*/snap/chromium/common/chromium/*/Preferences /home/*/.config/google-chrome/*/Preferences /root/.config/chromium/*/Preferences; do
+    [[ -f $pf ]] || continue
+    owner=$(stat -c %U "$pf")
+    if pgrep -u "$owner" -x 'chromium|chrome' >/dev/null 2>&1; then
+      warn "Chromium is open for $owner — close it and set Settings > Privacy and security by hand (the policy still applies)."; continue; fi
+    backup_file "$pf"
+    if python3 -c "$CHROME_PY" "$pf" 2>>"$LOG" && [[ -s $pf.cptmp ]]; then
+      cat "$pf.cptmp" >"$pf"; log "Chromium profile settings hardened: $pf"
+    else warn "Couldn't update $pf (not valid JSON?) — set Settings > Privacy and security by hand."; fi
+    rm -f "$pf.cptmp"
+  done
 fi
+
+
 
 section "Security auditing tools"
 if [[ ${APT_OK:-true} == true ]]; then
-  apt_install auditd audispd-plugins && { run systemctl enable --now auditd; log "auditd installed & enabled"; }
+  if apt_install auditd; then
+    apt_install audispd-plugins >/dev/null 2>&1
+    run systemctl enable --now auditd; log "auditd installed & enabled"
+  fi
   if apt_install aide aide-common; then
     log "AIDE (file integrity monitor) installed — initialise later with: sudo aideinit (slow)"
     review "[!] Optional: run 'sudo aideinit' to build the AIDE integrity database (takes several minutes)."
   fi
-  # libpam-tmpdir and apt-listbugs are low-risk hardening extras
-  apt_install libpam-tmpdir >/dev/null 2>&1
 fi
-# Enable process accounting if present
 unit_exists acct && run systemctl enable --now acct
 
+# Watch rules for files attackers tamper with. Written AFTER auditd is installed, and only
+# for paths that exist: one missing path makes auditctl stop loading the rest.
+# (/var/log/auth.log doesn't exist on journal-only systems.)
+if [[ -d /etc/audit/rules.d ]]; then
+  AUDF=/etc/audit/rules.d/cp-hardening.rules
+  : >"$AUDF"
+  for spec in "/etc/passwd identity" "/etc/shadow identity" "/etc/group identity" "/etc/gshadow identity" \
+              "/etc/sudoers scope" "/etc/sudoers.d/ scope" "/etc/ssh/sshd_config sshd" "/var/log/auth.log authlog" \
+              "/etc/pam.d/ pam" "/etc/crontab cron" "/etc/cron.d/ cron"; do
+    p=${spec% *}; k=${spec##* }
+    [[ -e $p ]] && echo "-w $p -p wa -k $k" >>"$AUDF"
+  done
+  chmod 640 "$AUDF"
+  if command -v augenrules >/dev/null && augenrules --load >>"$LOG" 2>&1; then
+    log "auditd watch rules loaded for passwd/shadow/sudoers/sshd/pam/cron"
+  else warn "auditd rules written to $AUDF but didn't load (immutable '-e 2' rules? reboot to apply)"; fi
+fi
+
 #---------------------------- AUTOMATIC UPDATES -------------------------------
-# Full "Software & Updates -> Updates" configuration. These are the exact knobs
-# the GUI (and the scoring engine) read: the APT::Periodic counters, the
-# unattended-upgrades security origin, and the systemd timers that run it.
+# The knobs a scoring engine reads: APT::Periodic counters, unattended-upgrades'
+# security origins, and the systemd timers that actually run it.
 section "Automatic updates (security + daily checks)"
 if [[ ${APT_OK:-true} == true ]]; then
   apt_install unattended-upgrades update-notifier-common apt-listchanges
@@ -2352,6 +4078,24 @@ fi
   echo; } >>"$REPORT"
 log "Daily update checks + automatic security upgrades fully configured"
 
+# Linux Mint Update Manager: Preferences > Automation > "Apply updates automatically", and
+# Options > "Automatically refresh the cache of updates" (what the class notes / scorer check)
+if $IS_MINT; then
+  if command -v mintupdate-automation >/dev/null 2>&1; then run mintupdate-automation upgrade enable
+  else mkdir -p /var/lib/linuxmint && touch /var/lib/linuxmint/mintupdate-automatic-upgrades.enabled; fi
+  unit_exists mintupdate-automation-upgrade.timer && { systemctl unmask mintupdate-automation-upgrade.timer >>"$LOG" 2>&1; run systemctl enable --now mintupdate-automation-upgrade.timer; }
+  MSCH=$(grep -ls 'id="com.linuxmint.updates"' /usr/share/glib-2.0/schemas/*.xml 2>/dev/null | head -1)
+  if [[ -n $MSCH ]] && command -v dconf >/dev/null 2>&1; then
+    mkdir -p /etc/dconf/profile /etc/dconf/db/local.d/locks
+    [[ -f /etc/dconf/profile/user ]] || printf 'user-db:user\nsystem-db:local\n' >/etc/dconf/profile/user
+    grep -qx 'system-db:local' /etc/dconf/profile/user || echo 'system-db:local' >>/etc/dconf/profile/user
+    { echo '[com/linuxmint/updates]'
+      for k in refresh-schedule-enabled auto-refresh autorefresh; do grep -q "key name=\"$k\"" "$MSCH" && echo "$k=true"; done; } >/etc/dconf/db/local.d/00-cp-mintupdate
+    run dconf update
+    log "Mint Update Manager: automatic upgrades on, update cache refreshed automatically"
+  else log "Mint Update Manager: automatic upgrades on"; review "Mint: open Update Manager > Edit > Preferences and confirm 'Automatically refresh the cache' is on."; fi
+fi
+
 #-------------------------------- UPDATES -------------------------------------
 if [[ $UPDATE_MODE != s && ${APT_OK:-true} == true ]]; then
   section "Installing updates (this can take a while)"
@@ -2360,7 +4104,10 @@ if [[ $UPDATE_MODE != s && ${APT_OK:-true} == true ]]; then
     echo "   Full upgrade running... (watch progress in another terminal: tail -f '$LOG')"
     apt-get upgrade "${APT_OPTS[@]}" >>"$LOG" 2>&1
     apt-get "${APT_OPTS[@]}" --with-new-pkgs upgrade >>"$LOG" 2>&1
-    apt-get dist-upgrade "${APT_OPTS[@]}" >>"$LOG" 2>&1
+    DU_RM=$(apt-get -s dist-upgrade 2>/dev/null | awk '/^Remv /{print $2}' | tr '\n' ' ')
+    if [[ -n ${DU_RM// /} ]]; then
+      warn "Skipped 'apt-get dist-upgrade': it would REMOVE these packages: $DU_RM— run it yourself only if that's OK"
+    else wait_for_apt; apt-get dist-upgrade "${APT_OPTS[@]}" >>"$LOG" 2>&1; fi
     log "Full system upgrade complete"
   else
     CRIT=(bash sudo openssl libssl3 libssl1.1 openssh-server openssh-client libpam-modules libpam-runtime
@@ -2383,8 +4130,7 @@ fi
 #------------------------------- INVENTORIES ----------------------------------
 #------------------------- MALWARE & INTEGRITY SCANS --------------------------
 section "Malware & integrity scanners"
-# These directly find the planted backdoors/trojaned binaries the scoring
-# engine rewards. They only REPORT (never auto-delete) — you review findings.
+# These find planted backdoors/trojaned binaries. They only REPORT (never auto-delete).
 if [[ ${APT_OK:-true} != true ]]; then
   warn "No working APT/internet — skipping scanner installs. Run them later once online."
 else
@@ -2394,7 +4140,7 @@ else
   if apt_install debsums; then
     echo "   Checking system binaries against package checksums (debsums)..."
     changed=$(debsums -s 2>&1 | grep -vE 'no md5sums|^$' )
-    { echo "--- debsums: MODIFIED or MISSING packaged files (a changed /bin/* is a red flag) ---"
+    { echo "--- debsums: MODIFIED or MISSING packaged files (a changed /usr/bin/* is a red flag) ---"
       [[ -n $changed ]] && sed 's/^/   /' <<<"$changed" || echo "   (none reported)"; echo; } >>"$REPORT"
     [[ -n $changed ]] && { warn "debsums found modified/missing system files — check REVIEW-ME.txt"; SCAN_SUMMARY+=("debsums: FLAGGED files"); } || SCAN_SUMMARY+=("debsums: clean")
   fi
@@ -2411,6 +4157,7 @@ else
   if apt_install rkhunter; then
     echo "   Running rkhunter (this takes a minute)..."
     sed -i 's/^UPDATE_MIRRORS=.*/UPDATE_MIRRORS=1/; s/^MIRRORS_MODE=.*/MIRRORS_MODE=0/; s/^WEB_CMD=.*/WEB_CMD=""/' /etc/rkhunter.conf 2>/dev/null
+    set_conf /etc/rkhunter.conf PKGMGR DPKG "="     # file checks use dpkg's md5sums, so --propupd can't bless a trojan
     run rkhunter --update; run rkhunter --propupd
     rkhunter --check --sk --nocolors >>"$LOG" 2>&1
     rk=$(grep -iE 'Warning' /var/log/rkhunter.log 2>/dev/null | sort -u)
@@ -2419,29 +4166,41 @@ else
     [[ -n $rk ]] && SCAN_SUMMARY+=("rkhunter: warnings (review)") || SCAN_SUMMARY+=("rkhunter: clean")
   fi
 
-  # ClamAV: update signatures then scan the places malware hides
+  # ClamAV: update signatures then scan the places malware hides.
+  # It loads ~1.5 GB of signatures into RAM — on a small VM that can freeze the desktop or get
+  # GNOME killed, so it only runs when there's enough free memory.
   if apt_install clamav clamav-freshclam; then
-    echo "   Updating ClamAV signatures (freshclam)..."
-    run systemctl stop clamav-freshclam
-    if freshclam >>"$LOG" 2>&1; then
-      echo "   Scanning (this can take several minutes)..."
-      SCANLOG="$LOGDIR/clamav-scan.txt"
-      clamscan -ri --max-filesize=200M --max-scansize=400M \
-        --exclude-dir='^/proc' --exclude-dir='^/sys' --exclude-dir='^/dev' --exclude-dir='^/run' \
-        /home /root /tmp /var/tmp /var/www /srv /opt /usr/local /etc >"$SCANLOG" 2>>"$LOG"
-      infected=$(awk -F': ' '/Infected files:/{print $2}' "$SCANLOG")
-      { echo "--- ClamAV results (full log: $SCANLOG) ---"
-        grep -E 'FOUND$' "$SCANLOG" | sed 's/^/   /'; echo "   Infected files: ${infected:-0}"; echo; } >>"$REPORT"
-      if [[ ${infected:-0} -gt 0 ]]; then warn "ClamAV found ${infected} infected file(s) — listed in REVIEW-ME.txt"; SCAN_SUMMARY+=("ClamAV: ${infected} infected"); else SCAN_SUMMARY+=("ClamAV: clean"); fi
-      run systemctl start clamav-freshclam
+    memkb=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
+    if (( ${memkb:-0} < 1600000 )); then
+      warn "ClamAV scan skipped: only $(( ${memkb:-0} / 1024 )) MB RAM free (it needs ~1.5 GB). Later, when idle: sudo clamscan -ri /home /tmp /opt"
+      SCAN_SUMMARY+=("ClamAV: skipped (low RAM)")
     else
-      warn "freshclam could not download virus signatures (offline?) — ClamAV scan skipped."
+      echo "   Updating ClamAV signatures (freshclam)..."
+      run systemctl stop clamav-freshclam
+      freshclam >>"$LOG" 2>&1 || info "freshclam didn't fully update (rate-limited/offline?) — using the signatures already present"
+      if compgen -G '/var/lib/clamav/*.c[vl]d' >/dev/null; then
+        echo "   Scanning (this can take several minutes)..."
+        SCANLOG="$LOGDIR/clamav-scan.txt"
+        nice -n 10 clamscan -ri --max-filesize=200M --max-scansize=400M \
+          --exclude-dir='^/proc' --exclude-dir='^/sys' --exclude-dir='^/dev' --exclude-dir='^/run' \
+          /home /root /tmp /var/tmp /var/www /srv /opt /usr/local /etc >"$SCANLOG" 2>>"$LOG"
+        infected=$(awk -F': ' '/Infected files:/{print $2}' "$SCANLOG")
+        { echo "--- ClamAV results (full log: $SCANLOG) ---"
+          grep -E 'FOUND$' "$SCANLOG" | sed 's/^/   /'; echo "   Infected files: ${infected:-0}"; echo; } >>"$REPORT"
+        if [[ ${infected:-0} =~ ^[0-9]+$ ]] && (( infected > 0 )); then warn "ClamAV found ${infected} infected file(s) — listed in REVIEW-ME.txt"; SCAN_SUMMARY+=("ClamAV: ${infected} infected"); else SCAN_SUMMARY+=("ClamAV: clean"); fi
+      else
+        warn "No ClamAV virus signatures could be downloaded (offline?) — ClamAV scan skipped."
+      fi
+      run systemctl start clamav-freshclam
     fi
   fi
 
   ((${#SCAN_SUMMARY[@]})) && log "Scan summary: ${SCAN_SUMMARY[*]}"
 fi
 
+pin_orphans
+
+#------------------------------- INVENTORIES ----------------------------------
 section "System inventories (for manual comparison)"
 dpkg -l >"$LOGDIR/packages.txt" 2>/dev/null
 apt-mark showmanual >"$LOGDIR/manual-packages.txt" 2>/dev/null
@@ -2455,16 +4214,100 @@ lastlog >"$LOGDIR/lastlog.txt" 2>/dev/null
 log "Inventories written to $LOGDIR"
 
 #-------------------------------- FINAL CHECKS --------------------------------
+section "Attack, tunneling and crypto-mining tool files"
+TOOL_NAMES='xmrig|xmr-stak|minerd|cpuminer|chisel|ngrok|frpc|frps|ligolo|ligolo-ng|linpeas|winpeas|les|linux-exploit-suggester[0-9]*|pspy|pspy32|pspy64|pwncat|pwncat-cs|rustscan|gobuster|feroxbuster|ffuf|dirsearch|mimikatz|lazagne|sliver-server|sliver-client|msfvenom|msfconsole|meterpreter|weevely|revshell|reverse[-_]?shell|php-reverse-shell|kerbrute|bloodhound|sharphound|nc\.exe|ncat\.exe|socat\.exe'
+mapfile -t TOOLS < <(find /home /root /tmp /var/tmp /dev/shm /opt /srv /usr/local /var/www -xdev -type f -regextype posix-extended \
+  -iregex ".*/(${TOOL_NAMES})(\.(sh|py|pl|rb|php|exe|elf|bin|jar|ps1|zip|tar|gz|tgz))*" 2>/dev/null | while IFS= read -r f; do pkg_owned "$f" || printf '%s\n' "$f"; done)
+quarantine_files "known attack / privilege-escalation / tunneling / crypto-mining tools" "${TOOLS[@]}"
+
+#----------------------- LOGGING, TIME, MOUNTS, BOOT --------------------------
+section "Logging, time sync, /dev/shm and boot settings"
+# Logging must be on and kept (attackers stop/mask rsyslog and journald)
+JD=/etc/systemd/journald.conf.d/99-cp.conf; mkdir -p "${JD%/*}"
+printf '[Journal]\nStorage=persistent\nCompress=yes\n' >"$JD"
+run systemctl restart systemd-journald
+for s in rsyslog systemd-journald; do
+  unit_exists "$s" || continue
+  systemctl unmask "$s" >>"$LOG" 2>&1; systemctl enable "$s" >>"$LOG" 2>&1; systemctl start "$s" >>"$LOG" 2>&1
+  systemctl is-active --quiet "$s" || warn "$s is not running — check: systemctl status $s"
+done
+log "Logging: journald keeps logs across reboots; rsyslog enabled"
+[[ -d /var/log ]] && find /var/log -xdev -type f -perm -0002 -exec chmod o-w {} + 2>/dev/null
+# Time sync (and not pointed at an attacker's server)
+if unit_exists systemd-timesyncd; then
+  systemctl unmask systemd-timesyncd >>"$LOG" 2>&1; run systemctl enable --now systemd-timesyncd; run timedatectl set-ntp true
+  grep -hsE '^[[:space:]]*(NTP|FallbackNTP)=' /etc/systemd/timesyncd.conf /etc/systemd/timesyncd.conf.d/*.conf | sed 's/^/   timesyncd: /' >>"$REPORT"
+  log "Time sync (systemd-timesyncd) enabled"
+elif unit_exists chrony; then run systemctl enable --now chrony; log "Time sync (chrony) enabled"
+  grep -hsE '^[[:space:]]*(server|pool)[[:space:]]' /etc/chrony/chrony.conf /etc/chrony/sources.d/* | sed 's/^/   chrony: /' >>"$REPORT"
+else review "[!] No time-sync service found — consider: apt install systemd-timesyncd"; fi
+# /dev/shm: no programs or device files (safe; /tmp is only reported, noexec there can break apt)
+if [[ -f /etc/fstab ]] && ! grep -qE '^[^#]*[[:space:]]/dev/shm[[:space:]]' /etc/fstab; then
+  backup_file /etc/fstab; echo 'tmpfs   /dev/shm   tmpfs   defaults,nodev,nosuid,noexec   0 0' >>/etc/fstab
+fi
+mount -o remount,nodev,nosuid,noexec /dev/shm 2>>"$LOG" && log "/dev/shm mounted nodev,nosuid,noexec"
+{ echo "--- Mount options for /tmp, /var/tmp, /dev/shm ---"; findmnt -no TARGET,OPTIONS /tmp /var/tmp /dev/shm 2>/dev/null | sed 's/^/   /'; echo; } >>"$REPORT"
+# Boot: kernel command line switches that turn security off
+if [[ -f /etc/default/grub ]]; then
+  BADK='(^|[[:space:]"])(apparmor=0|security=none|selinux=0|nokaslr|init=[^[:space:]"]+|single|rescue|systemd\.unit=(rescue|emergency)[^[:space:]"]*|mitigations=off|nopti|module\.sig_enforce=0|lockdown=none)([[:space:]"]|$)'
+  if grep -qE "^[[:space:]]*GRUB_CMDLINE_LINUX(_DEFAULT)?=.*$BADK" /etc/default/grub; then
+    warn "The kernel command line turns security features off:"; grep -nE '^[[:space:]]*GRUB_CMDLINE_LINUX' /etc/default/grub | sed 's/^/        /'
+    if ask_yn "   Remove those options and run update-grub?"; then
+      backup_file /etc/default/grub
+      for o in 'apparmor=0' 'security=none' 'selinux=0' 'nokaslr' 'init=[^[:space:]"]+' 'single' 'rescue' 'systemd\.unit=(rescue|emergency)[^[:space:]"]*' 'mitigations=off' 'nopti' 'module\.sig_enforce=0' 'lockdown=none'; do
+        sed -i -E "/^[[:space:]]*GRUB_CMDLINE_LINUX/ s/(^|[[:space:]\"])$o([[:space:]\"]|$)/\\1\\2/g" /etc/default/grub
+      done
+      command -v update-grub >/dev/null && run update-grub && log "Removed security-disabling kernel options and rebuilt the boot menu (applies after reboot)"
+    fi
+  fi
+  grep -sE 'GRUB_CMDLINE|GRUB_TIMEOUT|GRUB_DISABLE_RECOVERY' /etc/default/grub /etc/default/grub.d/*.cfg | sed 's/^/   grub: /' >>"$REPORT"
+fi
+[[ -r /proc/cmdline ]] && echo "   running kernel cmdline: $(cat /proc/cmdline)" >>"$REPORT"
+
+# Forensics helpers: network state and recently changed system files
+{ echo "--- Listening ports (ss -tulnp) ---"; ss -tulnp 2>/dev/null | sed 's/^/   /'
+  echo "--- Open network files (lsof -i -n -P) ---"; command -v lsof >/dev/null && lsof -i -n -P 2>/dev/null | sed 's/^/   /' | head -80
+  echo "--- Running services (systemctl list-units --type=service --state=running) ---"
+  systemctl list-units --type=service --state=running --no-pager --no-legend 2>/dev/null | sed 's/^/   /'
+  echo "--- service --status-all ---"; command -v service >/dev/null && service --status-all 2>/dev/null | sed 's/^/   /'
+  echo "--- Display manager: $(cat /etc/X11/default-display-manager 2>/dev/null || echo unknown) ---"
+  echo "--- Installed packages (apt list --installed: name / version) ---"; dpkg-query -W -f='   ${Package} ${Version}\n' 2>/dev/null | head -2500
+  echo; } >>"$REPORT"
+{ echo "--- Network: routes / neighbours / interfaces ---"; ip route 2>/dev/null | sed 's/^/   /'; ip neigh 2>/dev/null | sed 's/^/   /'
+  ip -brief addr 2>/dev/null | sed 's/^/   /'
+  echo "--- Files in /etc /usr/bin /usr/sbin /usr/local changed in the last 30 days (before this script) ---"
+  find /etc /usr/bin /usr/sbin /usr/local /usr/lib/systemd /lib/systemd -xdev -type f -mtime -30 ! -newer "$BACKUP/.start-marker" 2>/dev/null \
+    | grep -vE '^/etc/(ld\.so\.cache|mtab|adjtime)$' | head -150 | sed 's/^/   /'
+  echo; } >>"$REPORT"
 section "Final sanity checks"
 PROBLEMS=0
+# A libpam-runtime update during the upgrade re-runs pam-auth-update, which rewrites the
+# common-* files (nullok back in, our history/strength options gone) — put them back.
+CA=/etc/pam.d/common-auth; CPW=/etc/pam.d/common-password
+if [[ -n $(getent shadow "$MAIN_USER" | cut -d: -f2) ]] && grep -qE '^[^#]*pam_unix\.so.*nullok' "$CA"; then
+  sed -i -E '/^[[:space:]]*#/!s/[[:space:]]+nullok(_secure)?([[:space:]]|$)/\2/g' "$CA" && log "Removed 'nullok' again (an update had put it back)"
+fi
+if ${HAVE_PWHIST:-false} && ! grep -q pam_pwhistory "$CPW"; then
+  insert_before_first "$CPW" '^[[:space:]]*password[[:space:]].*pam_unix\.so' "password	requisite	pam_pwhistory.so remember=5 enforce_for_root use_authtok"
+  log "Re-added password history (an update had removed it)"
+fi
+grep -qE '^[[:space:]]*password[[:space:]].*pam_unix\.so.*remember=' "$CPW" || sed -i -E '/^[[:space:]]*password[[:space:]].*pam_unix\.so/{/remember=/!s/$/ remember=5/; /minlen=/!s/$/ minlen=12/}' "$CPW"
+command -v sudo >/dev/null || { warn "sudo is NOT installed — don't log out of your root shell until it is: apt install sudo"; ((PROBLEMS++)); }
 id "$MAIN_USER" | grep -qw sudo || { warn "YOU ($MAIN_USER) are not in the sudo group! Fix NOW in your root terminal: usermod -aG sudo $MAIN_USER"; ((PROBLEMS++)); }
-visudo -c >/dev/null 2>&1 || { warn "sudoers is INVALID — fix before logout!"; ((PROBLEMS++)); }
+if command -v sudo >/dev/null && ! sudo -l -U "$MAIN_USER" 2>/dev/null | grep -qE "$SUDO_ALL_RE"; then
+  warn "sudo does NOT give $MAIN_USER full admin rights — fix /etc/sudoers (visudo) before you log out!"; ((PROBLEMS++)); fi
+[[ -f /boot/grub/grub.cfg ]] && chmod 600 /boot/grub/grub.cfg 2>/dev/null   # a kernel update rewrites it as 444
+if command -v visudo >/dev/null; then visudo -c >/dev/null 2>&1 || { warn "sudoers is INVALID — fix before logout!"; ((PROBLEMS++)); }; fi
 pam_sanity_ok || { warn "PAM looks broken — keep your root shell open and verify you can log in!"; ((PROBLEMS++)); }
 if $NEED_SSH; then mkdir -p /run/sshd; sshd -t >/dev/null 2>&1 || { warn "sshd_config invalid"; ((PROBLEMS++)); }; fi
 extra_uid0=$(awk -F: '$3==0{print $1}' /etc/passwd | grep -vx root | tr '\n' ' ')
 [[ -n $extra_uid0 ]] && { warn "Still UID-0 accounts besides root: $extra_uid0"; ((PROBLEMS++)); }
 dup=$(awk -F: '{c[$3]++} END{for(u in c) if(c[u]>1) print u}' /etc/passwd)
 [[ -n $dup ]] && warn "Duplicate UID(s): $dup"
+for g in "${CRIT_GROUPS[@]}"; do
+  ok=0; for u in ${g#*|}; do systemctl is-active --quiet "$u" 2>/dev/null && ok=1; done
+  ((ok)) || { warn "README-critical service '${g%%|*}' is NOT running (${g#*|}) — penalty risk! Check: systemctl status"; ((PROBLEMS++)); }
+done
 
 { echo; echo "=== QUICK MANUAL CHECKLIST (things a script shouldn't automate) ==="
   echo " [ ] Re-read the README; do every FORENSICS question and scored task it lists."
@@ -2477,12 +4320,21 @@ dup=$(awk -F: '{c[$3]++} END{for(u in c) if(c[u]>1) print u}' /etc/passwd)
   echo " [ ] Empty the trash of deleted users only after you've answered forensics questions."
   echo; } >>"$REPORT"
 
-# Harden /etc/hosts only if clearly tampered (don't wipe legitimate entries blindly)
-if grep -qE '(^|[[:space:]])(0\.0\.0\.0|127\.0\.0\.1)[[:space:]]+.*(update|security|ubuntu|microsoft|google|antivirus|clamav)' /etc/hosts; then
-  backup_file /etc/hosts
-  review "[!] /etc/hosts may contain entries that block update/security sites — inspect it (backup saved)."
-  warn "/etc/hosts has suspicious redirect entries — review it (not auto-edited to avoid breaking name resolution)."
-fi
+# /etc/hosts: anything beyond localhost/this hostname/IPv6 defaults is shown and you decide
+HN=$(hostname 2>/dev/null); HNF=$(hostname -f 2>/dev/null)
+HOSTS_OK="^(localhost|localhost\.localdomain|ip6-localhost|ip6-loopback|ip6-allnodes|ip6-allrouters|ip6-localnet|ip6-mcastprefix|ip6-allhosts${HN:+|${HN//./\\.}|${HN//./\\.}\..*}${HNF:+|${HNF//./\\.}})$"
+mapfile -t HL </etc/hosts; HCH=0
+for ln in "${HL[@]}"; do
+  t=${ln%%#*}; read -r ip names <<<"$t"; [[ -z $ip ]] && continue
+  hbad=0; [[ $ip =~ ^(127\.|::1$|fe00::|ff0[0-9]::) ]] || hbad=1
+  for nm in $names; do [[ ${nm,,} =~ $HOSTS_OK ]] || hbad=1; done
+  ((hbad)) || continue
+  echo "${Y}   /etc/hosts:${N} $ln"
+  review "[!] Unusual /etc/hosts entry: $ln"
+  if ask_yn "   Comment out this /etc/hosts entry? (yes unless the README needs it)"; then
+    backup_file /etc/hosts; comment_line /etc/hosts "$ln" "disabled by CP script"; ((HCH++)); fi
+done
+((HCH)) && log "Disabled $HCH unusual /etc/hosts entr(ies) (redirects/blocks)"
 chmod 644 /etc/hosts; chown root:root /etc/hosts
 { echo "--- /etc/resolv.conf nameservers (verify these are expected, not attacker DNS) ---"
   grep -E '^[[:space:]]*nameserver' /etc/resolv.conf 2>/dev/null | sed 's/^/   /'; echo; } >>"$REPORT"
@@ -2510,6 +4362,11 @@ echo
 echo "${Y}DO THIS NOW, before logging out, using the root terminal you kept open:${N}"
 echo "   1. Open REVIEW-ME.txt and work through it — a lot of points live there."
 echo "   2. In a NEW terminal:  su - $MAIN_USER   then:  sudo echo ok   (confirm login + sudo still work)."
+echo "      (If you were just added to the sudo group, log out and back in first.)"
+if $HAVE_FAILLOCK; then
+  echo "      3 wrong passwords now LOCK an account for 10 minutes. To unlock early (from a root shell):"
+  echo "      faillock --user NAME --reset"
+fi
 echo "   3. Only then close your spare root shell."
 echo
 echo "${C}Reminder: the biggest point gains are the README's scored tasks and forensics${N}"
